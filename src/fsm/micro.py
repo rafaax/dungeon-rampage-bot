@@ -8,7 +8,7 @@ from src.fsm.states import MicroState
 from src.input.controller import InputController
 from src.vision.detector import Detection, ObjectDetector
 from src.vision.hud import HudState
-from src.vision.navigator import VisualNavigator
+from src.vision.navigator import NavGrid, RayResult, VisualNavigator
 from src.vision.screens import ScreenDetector
 from src.vision.stuck import StuckDetector
 
@@ -24,6 +24,11 @@ EXPLORE_DIRECTIONS: list[tuple[float, float]] = [
     (-1.0, 0.0),   # Esquerda (último recurso)
     (0.0, 1.0),    # Baixo (último recurso)
 ]
+
+# Tempo sem caminho até o alvo antes de desistir dele. Tolera falhas de poucos frames na máscara.
+ISOLATED_TIMEOUT_SECONDS = 1.5
+# Raio, em células da grade, dos contornos desenhados pelo próprio botão de chão
+SWITCH_CLEAR_RADIUS = 2
 
 
 class MicroFSM:
@@ -59,6 +64,9 @@ class MicroFSM:
         self._next_potion_at: float = 0.0
         self._ignore_loot_until: float = 0.0
         self._ignore_far_enemies_until: float = 0.0
+        self._ignore_switch_until: float = 0.0
+        self._isolated_since: float | None = None
+        self._isolated_last_at: float = 0.0
         self._combat_stuck_since: float | None = None
         self._enemy_seen_frames: int = 0
         self._explore_reset_at: float = 0.0
@@ -99,6 +107,7 @@ class MicroFSM:
 
         mask = self.navigator.build_obstacle_mask(frame, detections)
         rays = self.navigator.scan(mask)
+        grid = self.navigator.build_grid(mask)
         now = time.monotonic()
 
         # 1. Manobra ativa de desvio de parede (recua brevemente e segue numa nova direção livre)
@@ -134,9 +143,9 @@ class MicroFSM:
                 else:
                     self.state = MicroState.CHASE
                     self._combat_stuck_since = None
-                    sx, sy = self.navigator.steer((dx, dy), rays)
+                    (sx, sy), gave_up = self._steer_to(nearest.center, (w, h), grid, rays, now)
                     moving = self.controller.set_movement(sx, sy)
-                    if self._check_stuck(frame, moving, (sx, sy), perpendicular=True):
+                    if gave_up or self._check_stuck(frame, moving, (sx, sy), perpendicular=True):
                         self._ignore_far_enemies_until = now + 3.5
                     return
             else:
@@ -172,29 +181,32 @@ class MicroFSM:
                 return
 
         # 4. Pisar no botão de chão (placa de pressão) para liberar portões quando não há inimigos
-        if self.screen_detector is not None:
+        if self.screen_detector is not None and now >= self._ignore_switch_until:
             switch = self.screen_detector.find_template(frame, "floor_switch", threshold=0.72)
             if switch is not None:
                 self.state = MicroState.STEP_ON_SWITCH
-                dx, dy, _ = self._vector_to(player_center, (switch[0], switch[1]))
-                sx, sy = self.navigator.steer((dx, dy), rays)
+                (sx, sy), gave_up = self._steer_to(
+                    (switch[0], switch[1]), (w, h), grid, rays, now, clear_radius=SWITCH_CLEAR_RADIUS
+                )
                 moving = self.controller.set_movement(sx, sy)
-                self._check_stuck(frame, moving, (sx, sy), perpendicular=True)
+                if gave_up:
+                    self._ignore_switch_until = now + 3.0
+                else:
+                    self._check_stuck(frame, moving, (sx, sy), perpendicular=True)
                 return
 
-        # 5. Coletar loot próximo quando não há inimigos na tela (desviando de muros pelo LIDAR)
+        # 5. Coletar loot próximo quando não há inimigos na tela (contornando muros pelo A*)
         if loots and now >= self._ignore_loot_until:
             self.state = MicroState.COLLECT_LOOT
             nearest_loot = self._nearest(player_center, loots)
-            dx, dy, _ = self._vector_to(player_center, nearest_loot.center)
-            sx, sy = self.navigator.steer((dx, dy), rays)
+            (sx, sy), gave_up = self._steer_to(nearest_loot.center, (w, h), grid, rays, now)
             moving = self.controller.set_movement(sx, sy)
-            if self._check_stuck(frame, moving, (sx, sy)):
+            if gave_up or self._check_stuck(frame, moving, (sx, sy)):
                 # Evita insistir em loot atrás de parede ou falso positivo fora da arena
                 self._ignore_loot_until = now + 3.0
             return
 
-        # 5. Exploração guiada pelo LIDAR Visual com inércia de direção (evita zigue-zague/rodar no lugar)
+        # 6. Exploração guiada pelo LIDAR Visual com inércia de direção (evita zigue-zague/rodar no lugar)
         self.state = MicroState.EXPLORE
         if self._explore_idx > 1 and now >= self._explore_reset_at:
             self._explore_idx = 0
@@ -208,6 +220,38 @@ class MicroFSM:
         moving = self.controller.set_movement(sx, sy)
         if self._check_stuck(frame, moving, (sx, sy)):
             self._explore_reset_at = now + 4.0
+
+    def _steer_to(
+        self,
+        target: tuple[int, int],
+        frame_size: tuple[int, int],
+        grid: NavGrid,
+        rays: list[RayResult],
+        now: float,
+        clear_radius: int = 0,
+    ) -> tuple[tuple[float, float], bool]:
+        """Direção até o alvo pelo A* e se é hora de desistir dele.
+
+        Sem caminho, segue o raio livre mais alinhado, pois a máscara pode ter falhado por alguns
+        frames. Se o alvo continuar isolado por ISOLATED_TIMEOUT_SECONDS, sinaliza a desistência.
+        """
+        w, h = frame_size
+        dx, dy, _ = self._vector_to((w // 2, h // 2), target)
+        path = self.navigator.plan_to(grid, (target[0] / w, target[1] / h), clear_radius=clear_radius)
+        if path is not None:
+            self._isolated_since = None
+            # Já na célula do alvo: termina a aproximação em linha reta
+            return (path.direction if len(path.cells) > 1 else (dx, dy)), False
+
+        # A contagem sobrevive à manobra de destravamento (1.65s), mas não a uma pausa maior
+        if self._isolated_since is None or now - self._isolated_last_at > 2.0:
+            self._isolated_since = now
+        self._isolated_last_at = now
+        gave_up = now - self._isolated_since >= ISOLATED_TIMEOUT_SECONDS
+        if gave_up:
+            self._isolated_since = None
+            logger.info("Alvo sem caminho livre. Ignorando temporariamente.")
+        return self.navigator.steer((dx, dy), rays), gave_up
 
     def _trigger_unstuck(self, current_dir: tuple[float, float], perpendicular: bool = False) -> None:
         # 0) Tenta quebrar caixas/barris destrutíveis à frente antes de recuar e contornar
