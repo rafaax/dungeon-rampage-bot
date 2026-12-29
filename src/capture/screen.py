@@ -48,10 +48,10 @@ def _get_client_region(hwnd: int) -> Optional[WindowRegion]:
     return WindowRegion(left=pt.x, top=pt.y, width=width, height=height)
 
 
-def find_window_by_process(process_name: str) -> Optional[WindowRegion]:
-    """Localiza a área útil (client rect) da janela principal pertencente ao .exe."""
+def find_window_by_process(process_name: str) -> Optional[tuple[int, WindowRegion]]:
+    """Localiza (hwnd, client_rect) da janela principal pertencente ao .exe."""
     target = process_name.lower()
-    best: Optional[WindowRegion] = None
+    best: Optional[tuple[int, WindowRegion]] = None
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def _enum_cb(hwnd: int, _lparam: int) -> bool:
@@ -63,8 +63,8 @@ def find_window_by_process(process_name: str) -> Optional[WindowRegion]:
         exe = _get_process_name(pid.value)
         if exe and exe.lower() == target:
             region = _get_client_region(hwnd)
-            if region and (best is None or region.width * region.height > best.width * best.height):
-                best = region
+            if region and (best is None or region.width * region.height > best[1].width * best[1].height):
+                best = (hwnd, region)
         return True
 
     _user32.EnumWindows(_enum_cb, 0)
@@ -85,6 +85,7 @@ class ScreenCapture:
         self.process_name = process_name
         self.backend = backend.lower()
         self.target_fps = target_fps
+        self._hwnd: Optional[int] = None
         self._region: Optional[WindowRegion] = None
         self._cam = None
         self._sct = None
@@ -92,9 +93,9 @@ class ScreenCapture:
     def locate_window(self) -> Optional[WindowRegion]:
         """Localiza a janela pelo .exe (preferencial) ou pelo título."""
         if self.process_name:
-            region = find_window_by_process(self.process_name)
-            if region is not None:
-                self._region = region
+            found = find_window_by_process(self.process_name)
+            if found is not None:
+                self._hwnd, self._region = found
                 return self._region
 
         import pygetwindow as gw
@@ -104,6 +105,7 @@ class ScreenCapture:
             return None
 
         win = windows[0]
+        self._hwnd = getattr(win, "_hWnd", None)
         self._region = WindowRegion(
             left=win.left,
             top=win.top,
@@ -111,6 +113,12 @@ class ScreenCapture:
             height=win.height,
         )
         return self._region
+
+    def is_window_focused(self) -> bool:
+        """Retorna True se a janela do jogo está em primeiro plano (foco ativo)."""
+        if self._hwnd is None:
+            return False
+        return int(_user32.GetForegroundWindow()) == int(self._hwnd)
 
     def _start_dxcam(self, region: WindowRegion) -> bool:
         try:
