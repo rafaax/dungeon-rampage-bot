@@ -18,6 +18,7 @@ class MicroState(Enum):
     CHASE = auto()
     COMBAT = auto()
     RETREAT_AND_HEAL = auto()
+    STEP_ON_SWITCH = auto()
     COLLECT_LOOT = auto()
     UNSTUCK = auto()
 
