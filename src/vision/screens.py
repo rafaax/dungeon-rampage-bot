@@ -15,6 +15,20 @@ class GameScreen(Enum):
     VICTORY = auto()
 
 
+# Regiões normalizadas [x1, y1, x2, y2] onde cada template fixo aparece (com folga)
+TEMPLATE_SEARCH_ROIS: dict[str, tuple[float, float, float, float]] = {
+    "victory_banner": (0.25, 0.35, 0.75, 0.62),
+    "knocked_out_panel": (0.74, 0.38, 1.00, 0.58),
+    "exit_to_town_btn": (0.74, 0.72, 1.00, 0.88),
+    "dungeon_confirm_battle": (0.46, 0.60, 0.72, 0.80),
+    "friends_only_unchecked": (0.45, 0.46, 0.72, 0.58),
+    "world_map_header": (0.14, 0.00, 0.40, 0.11),
+    "town_header": (0.14, 0.00, 0.34, 0.11),
+    "town_battle_btn": (0.38, 0.20, 0.66, 0.40),
+    "in_dungeon_hud": (0.04, 0.01, 0.15, 0.15),
+}
+
+
 class ScreenDetector:
     """Identifica a tela atual do jogo por template matching em resolução canônica."""
 
@@ -23,10 +37,15 @@ class ScreenDetector:
         templates_dir: Path,
         threshold: float = 0.80,
         canonical_size: tuple[int, int] = (1280, 720),
+        match_scale: float = 0.5,
     ) -> None:
         self.templates_dir = templates_dir
         self.threshold = threshold
-        self.canonical_size = canonical_size
+        self.canonical_size = (
+            int(canonical_size[0] * match_scale),
+            int(canonical_size[1] * match_scale),
+        )
+        self.match_scale = match_scale
         self._templates: dict[str, np.ndarray] = {}
         self._load_templates()
 
@@ -35,16 +54,61 @@ class ScreenDetector:
             return
         for img_path in self.templates_dir.glob("*.png"):
             img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
-            if img is not None:
-                self._templates[img_path.stem] = img
+            if img is None:
+                continue
+            if self.match_scale != 1.0:
+                new_w = max(1, int(img.shape[1] * self.match_scale))
+                new_h = max(1, int(img.shape[0] * self.match_scale))
+                img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            self._templates[img_path.stem] = img
 
-    def _normalize_frame(self, frame: np.ndarray) -> tuple[np.ndarray, float, float]:
+    def _match_in_frame(
+        self,
+        frame: np.ndarray,
+        name: str,
+        threshold: Optional[float] = None,
+        anchor: tuple[float, float] = (0.5, 0.5),
+    ) -> Optional[tuple[int, int, float]]:
+        template = self._templates.get(name)
+        if template is None:
+            return None
+
         orig_h, orig_w = frame.shape[:2]
         target_w, target_h = self.canonical_size
-        if (orig_w, orig_h) == (target_w, target_h):
-            return frame, 1.0, 1.0
-        resized = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
-        return resized, orig_w / target_w, orig_h / target_h
+        scale_x = orig_w / target_w
+        scale_y = orig_h / target_h
+
+        roi = TEMPLATE_SEARCH_ROIS.get(name)
+        if roi is not None:
+            ox1, oy1 = int(roi[0] * orig_w), int(roi[1] * orig_h)
+            ox2, oy2 = int(roi[2] * orig_w), int(roi[3] * orig_h)
+            rx1, ry1 = int(roi[0] * target_w), int(roi[1] * target_h)
+            rx2, ry2 = int(roi[2] * target_w), int(roi[3] * target_h)
+            crop = frame[oy1:oy2, ox1:ox2]
+            if (orig_w, orig_h) != (target_w, target_h):
+                search_area = cv2.resize(crop, (rx2 - rx1, ry2 - ry1), interpolation=cv2.INTER_LINEAR)
+            else:
+                search_area = crop
+        else:
+            rx1, ry1 = 0, 0
+            if (orig_w, orig_h) != (target_w, target_h):
+                search_area = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                search_area = frame
+
+        th, tw = template.shape[:2]
+        if search_area.shape[0] < th or search_area.shape[1] < tw:
+            return None
+
+        res = cv2.matchTemplate(search_area, template, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        min_score = self.threshold if threshold is None else threshold
+        if max_val < min_score:
+            return None
+
+        px = int((rx1 + max_loc[0] + tw * anchor[0]) * scale_x)
+        py = int((ry1 + max_loc[1] + th * anchor[1]) * scale_y)
+        return (px, py, float(max_val))
 
     def find_template(
         self,
@@ -54,24 +118,10 @@ class ScreenDetector:
         anchor: tuple[float, float] = (0.5, 0.5),
     ) -> Optional[tuple[int, int, float]]:
         """Retorna (x, y, score) na resolução original do frame, ou None."""
-        template = self._templates.get(name)
-        if template is None:
-            return None
-
-        norm_frame, scale_x, scale_y = self._normalize_frame(frame)
-        res = cv2.matchTemplate(norm_frame, template, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        min_score = self.threshold if threshold is None else threshold
-        if max_val < min_score:
-            return None
-
-        th, tw = template.shape[:2]
-        px = int((max_loc[0] + tw * anchor[0]) * scale_x)
-        py = int((max_loc[1] + th * anchor[1]) * scale_y)
-        return (px, py, float(max_val))
+        return self._match_in_frame(frame, name, threshold, anchor)
 
     def detect_screen(self, frame: np.ndarray) -> GameScreen:
-        """Detecta a tela atual por ordem de prioridade."""
+        """Detecta a tela atual recortando e redimensionando apenas as ROIs pequenas."""
         checks = [
             ("victory_banner", GameScreen.VICTORY),
             ("knocked_out_panel", GameScreen.KNOCKED_OUT),
@@ -81,6 +131,6 @@ class ScreenDetector:
             ("in_dungeon_hud", GameScreen.IN_DUNGEON),
         ]
         for template_name, screen in checks:
-            if self.find_template(frame, template_name) is not None:
+            if self._match_in_frame(frame, template_name) is not None:
                 return screen
         return GameScreen.UNKNOWN
