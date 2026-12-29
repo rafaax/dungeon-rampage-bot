@@ -31,7 +31,7 @@ class MacroFSM:
         self.hud_reader = hud_reader
         self.controller = controller
         self.macro_only = macro_only
-        self.micro = MicroFSM(config, object_detector, controller)
+        self.micro = MicroFSM(config, object_detector, controller, screen_detector=screen_detector)
 
         prog = config["progression"]
         self.dungeon_nodes: list[dict[str, Any]] = config["dungeons"]["nodes"]
