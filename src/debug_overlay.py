@@ -1,0 +1,147 @@
+"""Ferramenta de debug visual (somente leitura) para validar telas e HUD em tempo real.
+
+Uso ao vivo (com o jogo aberto):
+    python -m src.debug_overlay
+
+Uso offline em uma imagem ou pasta de prints:
+    python -m src.debug_overlay --image caminho/para/print.jpg
+"""
+
+import argparse
+import time
+from pathlib import Path
+from typing import Any
+import cv2
+import numpy as np
+
+from src.capture.screen import ScreenCapture
+from src.config import load_config
+from src.vision.hud import HudReader
+from src.vision.screens import GameScreen, ScreenDetector
+
+
+def _draw_roi(frame: np.ndarray, roi: list[float], label: str, color: tuple[int, int, int]) -> None:
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+    cv2.putText(frame, label, (x1, max(15, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
+
+
+def annotate_frame(
+    frame: np.ndarray,
+    config: dict[str, Any],
+    screen_detector: ScreenDetector,
+    hud_reader: HudReader,
+    fps: float = 0.0,
+) -> np.ndarray:
+    canvas = frame.copy()
+    screen = screen_detector.detect_screen(frame)
+
+    # Painel de status no topo central
+    status_lines = [f"SCREEN: {screen.name} | FPS: {fps:.1f}"]
+
+    if screen in (GameScreen.IN_DUNGEON, GameScreen.KNOCKED_OUT):
+        hud = hud_reader.read(frame)
+        status_lines.append(
+            f"HP: {hud.hp_ratio:.0%} | MANA: {hud.mana_ratio:.0%} | RAMPAGE: {hud.rampage_ratio:.0%}"
+        )
+        rois = config["hud_rois"]
+        _draw_roi(canvas, rois["hp_bar"], f"HP {hud.hp_ratio:.0%}", (0, 60, 255))
+        _draw_roi(canvas, rois["mana_bar"], f"MP {hud.mana_ratio:.0%}", (255, 80, 200))
+        _draw_roi(canvas, rois["rampage_bar"], f"RAMP {hud.rampage_ratio:.0%}", (0, 180, 255))
+
+    if screen == GameScreen.DUNGEON_CONFIRM:
+        chk = screen_detector.find_template(
+            frame, "friends_only_unchecked", threshold=0.90, anchor=(0.93, 0.5)
+        )
+        if chk:
+            cv2.circle(canvas, (chk[0], chk[1]), 12, (0, 255, 255), 3)
+            status_lines.append("SOLO CHECKBOX: UNCHECKED (bot vai marcar)")
+        else:
+            status_lines.append("SOLO CHECKBOX: OK")
+
+    if screen == GameScreen.KNOCKED_OUT:
+        btn = screen_detector.find_template(frame, "exit_to_town_btn", threshold=0.92)
+        if btn:
+            cv2.circle(canvas, (btn[0], btn[1]), 12, (0, 255, 0), 3)
+            status_lines.append("EXIT TO TOWN: PRONTO")
+        else:
+            status_lines.append("EXIT TO TOWN: AGUARDANDO")
+
+    # Fundo escuro para leitura clara do status
+    box_h = 28 * len(status_lines) + 16
+    cv2.rectangle(canvas, (10, canvas.shape[0] - box_h - 10), (540, canvas.shape[0] - 10), (20, 20, 20), -1)
+    for idx, line in enumerate(status_lines):
+        y = canvas.shape[0] - box_h + 22 + idx * 26
+        cv2.putText(canvas, line, (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 180), 2)
+
+    return canvas
+
+
+def run_live(config: dict[str, Any], screen_detector: ScreenDetector, hud_reader: HudReader) -> None:
+    win_cfg = config["window"]
+    capture = ScreenCapture(
+        window_title=win_cfg["title"],
+        process_name=win_cfg.get("process_name"),
+        backend=win_cfg.get("capture_backend", "dxcam"),
+        target_fps=60,
+    )
+    win_name = "Dungeon Rampage Bot - Debug Overlay (Q ou ESC para sair)"
+    print(f"Aguardando processo '{win_cfg.get('process_name')}'... Pressione Q ou ESC na janela de debug para sair.")
+
+    last_t = time.monotonic()
+    fps_smooth = 0.0
+    try:
+        while True:
+            frame = capture.grab()
+            if frame is None:
+                time.sleep(0.1)
+                continue
+
+            now = time.monotonic()
+            inst_fps = 1.0 / max(1e-4, now - last_t)
+            fps_smooth = inst_fps if fps_smooth == 0.0 else (fps_smooth * 0.85 + inst_fps * 0.15)
+            last_t = now
+
+            preview = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_LINEAR) if frame.shape[:2] != (720, 1280) else frame
+            vis = annotate_frame(preview, config, screen_detector, hud_reader, fps=fps_smooth)
+            cv2.imshow(win_name, vis)
+
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+    finally:
+        capture.close()
+        cv2.destroyAllWindows()
+
+
+def run_offline(image_path: Path, config: dict[str, Any], screen_detector: ScreenDetector, hud_reader: HudReader) -> None:
+    frame = cv2.imread(str(image_path))
+    if frame is None:
+        raise FileNotFoundError(f"Não foi possível abrir a imagem: {image_path}")
+
+    vis = annotate_frame(frame, config, screen_detector, hud_reader, fps=0.0)
+    preview = cv2.resize(vis, (1280, 720), interpolation=cv2.INTER_AREA)
+    cv2.imshow(f"Debug Offline - {image_path.name}", preview)
+    cv2.waitKey(0)
+    cv2.destroyAllWindows()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Debug visual de visão computacional (somente leitura).")
+    parser.add_argument("--image", type=Path, help="Testa uma imagem estática em vez de capturar o jogo ao vivo.")
+    args = parser.parse_args()
+
+    config = load_config()
+    root = Path(__file__).resolve().parent.parent
+    screen_detector = ScreenDetector(root / "assets" / "templates")
+    hud_reader = HudReader(config["hud_rois"])
+
+    if args.image:
+        run_offline(args.image, config, screen_detector, hud_reader)
+    else:
+        run_live(config, screen_detector, hud_reader)
+
+
+if __name__ == "__main__":
+    main()
