@@ -77,8 +77,13 @@ class MacroFSM:
         self.state = MacroState.CONFIRM_SOLO_AND_START
         self.controller.release_all()
 
-        # Garante modo solo: marca 'PLAY WITH FRIENDS ONLY' se estiver desmarcado
-        unchecked = self.screen_detector.find_template(frame, "friends_only_unchecked")
+        # Garante modo solo: marca 'PLAY WITH FRIENDS ONLY' clicando no checkbox à direita
+        unchecked = self.screen_detector.find_template(
+            frame,
+            "friends_only_unchecked",
+            threshold=0.90,
+            anchor=(0.93, 0.5),
+        )
         if unchecked:
             logger.info("Marcando PLAY WITH FRIENDS ONLY")
             self.controller.click_pixel(region, unchecked[0], unchecked[1])
@@ -100,7 +105,7 @@ class MacroFSM:
         self.state = MacroState.HANDLE_DEFEAT
         self.controller.release_all()
 
-        exit_btn = self.screen_detector.find_template(frame, "exit_to_town_btn")
+        exit_btn = self.screen_detector.find_template(frame, "exit_to_town_btn", threshold=0.92)
         if not exit_btn:
             return
 
