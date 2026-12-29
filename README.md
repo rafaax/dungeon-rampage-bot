@@ -11,6 +11,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `screens.py`: detecção de telas fixas (`TOWN`, `WORLD_MAP`, `CONFIRM_DUNGEON`, `VICTORY`, `KNOCKED_OUT`) via OpenCV *template matching*.
   - `hud.py`: leitura de HP, Mana, barra de Rampage (HSV) e Nível/XP.
   - `detector.py`: detecção de inimigos, loot e obstáculos via YOLO.
+  - `navigator.py`: grade 2D de obstáculos e caminho A* local até o alvo ou a saída, com 8 raios como reserva.
   - `stuck.py`: detecção de travamento em paredes/obstáculos por diferença de frames.
 - `src/fsm/`:
   - `macro.py`: fluxo fora de combate (cidade, seleção de dungeon, voltar fase em caso de mortes consecutivas, avançar fase após farm).
@@ -38,3 +39,15 @@ python -m src.main
 ```
 
 Pressione **`F12`** a qualquer momento para encerrar o bot imediatamente.
+
+Para ver em tempo real as detecções, a grade de obstáculos e o caminho A* (somente leitura):
+
+```powershell
+python -m src.debug_overlay
+```
+
+## Testes
+
+```powershell
+python -m pytest
+```
