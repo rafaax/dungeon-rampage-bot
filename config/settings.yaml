@@ -1,5 +1,7 @@
 window:
-  title: "Dungeon Rampage"
+  process_name: "DungeonRampage.exe"
+  title: "Dungeon Rampage Remastered!"
+  capture_backend: "dxcam"
   expected_width: 1280
   expected_height: 720
 
@@ -22,9 +24,9 @@ controls:
 
 # Regiões normalizadas [x1, y1, x2, y2] (0.0 a 1.0) relativas à janela do jogo
 hud_rois:
-  hp_bar: [0.075, 0.040, 0.200, 0.070]
-  mana_bar: [0.075, 0.075, 0.200, 0.105]
-  rampage_bar: [0.875, 0.935, 0.965, 0.980]
+  hp_bar: [0.095, 0.045, 0.199, 0.068]
+  mana_bar: [0.095, 0.078, 0.199, 0.101]
+  rampage_bar: [0.879, 0.948, 0.958, 0.978]
   level_badge: [0.785, 0.015, 0.835, 0.095]
 
 # Coordenadas normalizadas [x, y] dos nós de dungeon na liga atual

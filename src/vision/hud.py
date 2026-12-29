@@ -18,14 +18,28 @@ def _crop_normalized(frame: np.ndarray, roi: Sequence[float]) -> np.ndarray:
     return frame[y1:y2, x1:x2]
 
 
-def _bar_fill_ratio(crop: np.ndarray, lower_hsv: tuple[int, int, int], upper_hsv: tuple[int, int, int]) -> float:
+def _rightmost_fill_ratio(
+    crop: np.ndarray,
+    hsv_ranges: Sequence[tuple[tuple[int, int, int], tuple[int, int, int]]],
+    col_threshold: float = 0.15,
+) -> float:
+    """Mede o preenchimento da barra pela coluna mais à direita com cor ativa.
+
+    Usar a borda direita evita que o texto branco central (ex.: '198 / 198')
+    reduza artificialmente o percentual lido.
+    """
     if crop.size == 0:
         return 0.0
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array(lower_hsv), np.array(upper_hsv))
-    # Verifica preenchimento por coluna para estimar o percentual horizontal da barra
-    col_filled = (mask > 0).mean(axis=0) > 0.35
-    return float(col_filled.mean())
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    for lower, upper in hsv_ranges:
+        mask = cv2.bitwise_or(mask, cv2.inRange(hsv, np.array(lower), np.array(upper)))
+
+    col_hits = (mask > 0).mean(axis=0) > col_threshold
+    indices = np.where(col_hits)[0]
+    if len(indices) == 0:
+        return 0.0
+    return float((indices[-1] + 1) / crop.shape[1])
 
 
 class HudReader:
@@ -39,13 +53,18 @@ class HudReader:
         mana_crop = _crop_normalized(frame, self.hud_rois["mana_bar"])
         rampage_crop = _crop_normalized(frame, self.hud_rois["rampage_bar"])
 
-        # Vermelho no espaço HSV cobre faixas próximas a 0 e 180
-        hp_low = _bar_fill_ratio(hp_crop, (0, 120, 100), (10, 255, 255))
-        hp_high = _bar_fill_ratio(hp_crop, (170, 120, 100), (180, 255, 255))
-        hp_ratio = max(hp_low, hp_high)
-
-        mana_ratio = _bar_fill_ratio(mana_crop, (125, 80, 80), (160, 255, 255))
-        rampage_ratio = _bar_fill_ratio(rampage_crop, (10, 140, 120), (30, 255, 255))
+        hp_ratio = _rightmost_fill_ratio(
+            hp_crop,
+            [((0, 140, 130), (10, 255, 255)), ((170, 140, 130), (180, 255, 255))],
+        )
+        mana_ratio = _rightmost_fill_ratio(
+            mana_crop,
+            [((125, 100, 140), (155, 255, 255))],
+        )
+        rampage_ratio = _rightmost_fill_ratio(
+            rampage_crop,
+            [((10, 150, 170), (35, 255, 255))],
+        )
 
         return HudState(
             hp_ratio=hp_ratio,
