@@ -1,3 +1,4 @@
+import argparse
 import logging
 import threading
 import time
@@ -34,6 +35,19 @@ def _start_kill_switch(stop_event: threading.Event, key_name: str) -> keyboard.L
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Dungeon Rampage Bot")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Apenas registra no log os cliques/teclas que seriam executados, sem enviar inputs.",
+    )
+    parser.add_argument(
+        "--macro-only",
+        action="store_true",
+        help="Executa apenas a Macro-FSM (menus, seleção/regressão de dungeon, derrota/vitória), sem combate.",
+    )
+    args = parser.parse_args()
+
     config = load_config()
     root = Path(__file__).resolve().parent.parent
 
@@ -51,20 +65,31 @@ def main() -> None:
     screen_detector = ScreenDetector(root / "assets" / "templates")
     hud_reader = HudReader(config["hud_rois"])
     object_detector = ObjectDetector(root / "models" / "best.pt")
-    controller = InputController(config["controls"])
-    macro_fsm = MacroFSM(config, screen_detector, hud_reader, object_detector, controller)
+    controller = InputController(config["controls"], dry_run=args.dry_run)
+    macro_fsm = MacroFSM(
+        config,
+        screen_detector,
+        hud_reader,
+        object_detector,
+        controller,
+        macro_only=args.macro_only,
+    )
 
     frame_interval = 1.0 / max(1, config["loop"]["target_fps"])
-    logger.info("Bot iniciado. Pressione %s para parar imediatamente.", kill_key.upper())
+    mode_label = "DRY-RUN" if args.dry_run else ("MACRO-ONLY" if args.macro_only else "COMPLETO")
+    logger.info("Bot iniciado [%s]. Pressione %s para parar imediatamente.", mode_label, kill_key.upper())
 
     try:
         while not stop_event.is_set():
             tick_start = time.monotonic()
             frame = capture.grab()
             if frame is not None and capture.region is not None:
-                macro_fsm.step(frame, capture.region)
+                if args.dry_run or capture.is_window_focused():
+                    macro_fsm.step(frame, capture.region)
+                else:
+                    controller.release_all()
             else:
-                logger.debug("Aguardando janela '%s'...", config["window"]["title"])
+                logger.debug("Aguardando processo '%s'...", win_cfg.get("process_name"))
                 time.sleep(0.5)
 
             elapsed = time.monotonic() - tick_start
