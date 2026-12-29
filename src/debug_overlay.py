@@ -16,8 +16,15 @@ import numpy as np
 
 from src.capture.screen import ScreenCapture
 from src.config import load_config
+from src.vision.detector import ObjectDetector
 from src.vision.hud import HudReader
 from src.vision.screens import GameScreen, ScreenDetector
+
+DETECTION_COLORS: dict[str, tuple[int, int, int]] = {
+    "enemy": (0, 50, 255),
+    "loot": (0, 215, 255),
+    "gate": (255, 220, 0),
+}
 
 
 def _draw_roi(frame: np.ndarray, roi: list[float], label: str, color: tuple[int, int, int]) -> None:
@@ -32,6 +39,7 @@ def annotate_frame(
     config: dict[str, Any],
     screen_detector: ScreenDetector,
     hud_reader: HudReader,
+    object_detector: ObjectDetector | None = None,
     fps: float = 0.0,
 ) -> np.ndarray:
     canvas = frame.copy()
@@ -49,6 +57,25 @@ def annotate_frame(
         _draw_roi(canvas, rois["hp_bar"], f"HP {hud.hp_ratio:.0%}", (0, 60, 255))
         _draw_roi(canvas, rois["mana_bar"], f"MP {hud.mana_ratio:.0%}", (255, 80, 200))
         _draw_roi(canvas, rois["rampage_bar"], f"RAMP {hud.rampage_ratio:.0%}", (0, 180, 255))
+
+    if screen == GameScreen.IN_DUNGEON and object_detector is not None:
+        detections = object_detector.detect(frame)
+        if detections:
+            for det in detections:
+                color = DETECTION_COLORS.get(det.label, (0, 255, 100))
+                cv2.rectangle(canvas, (det.x1, det.y1), (det.x2, det.y2), color, 2)
+                cv2.putText(
+                    canvas,
+                    f"{det.label} {det.confidence:.2f}",
+                    (det.x1, max(15, det.y1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    color,
+                    2,
+                )
+            enemies = sum(1 for d in detections if d.label == "enemy")
+            loots = sum(1 for d in detections if d.label == "loot")
+            status_lines.append(f"YOLO: {enemies} enemy | {loots} loot")
 
     if screen == GameScreen.DUNGEON_CONFIRM:
         chk = screen_detector.find_template(
@@ -81,7 +108,12 @@ def annotate_frame(
     return canvas
 
 
-def run_live(config: dict[str, Any], screen_detector: ScreenDetector, hud_reader: HudReader) -> None:
+def run_live(
+    config: dict[str, Any],
+    screen_detector: ScreenDetector,
+    hud_reader: HudReader,
+    object_detector: ObjectDetector | None = None,
+) -> None:
     win_cfg = config["window"]
     capture = ScreenCapture(
         window_title=win_cfg["title"],
@@ -107,7 +139,7 @@ def run_live(config: dict[str, Any], screen_detector: ScreenDetector, hud_reader
             last_t = now
 
             preview = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_LINEAR) if frame.shape[:2] != (720, 1280) else frame
-            vis = annotate_frame(preview, config, screen_detector, hud_reader, fps=fps_smooth)
+            vis = annotate_frame(preview, config, screen_detector, hud_reader, object_detector=object_detector, fps=fps_smooth)
             cv2.imshow(win_name, vis)
 
             key = cv2.waitKey(1) & 0xFF
@@ -118,12 +150,18 @@ def run_live(config: dict[str, Any], screen_detector: ScreenDetector, hud_reader
         cv2.destroyAllWindows()
 
 
-def run_offline(image_path: Path, config: dict[str, Any], screen_detector: ScreenDetector, hud_reader: HudReader) -> None:
+def run_offline(
+    image_path: Path,
+    config: dict[str, Any],
+    screen_detector: ScreenDetector,
+    hud_reader: HudReader,
+    object_detector: ObjectDetector | None = None,
+) -> None:
     frame = cv2.imread(str(image_path))
     if frame is None:
         raise FileNotFoundError(f"Não foi possível abrir a imagem: {image_path}")
 
-    vis = annotate_frame(frame, config, screen_detector, hud_reader, fps=0.0)
+    vis = annotate_frame(frame, config, screen_detector, hud_reader, object_detector=object_detector, fps=0.0)
     preview = cv2.resize(vis, (1280, 720), interpolation=cv2.INTER_AREA)
     cv2.imshow(f"Debug Offline - {image_path.name}", preview)
     cv2.waitKey(0)
@@ -139,11 +177,12 @@ def main() -> None:
     root = Path(__file__).resolve().parent.parent
     screen_detector = ScreenDetector(root / "assets" / "templates")
     hud_reader = HudReader(config["hud_rois"])
+    object_detector = ObjectDetector(root / "models" / "best.pt")
 
     if args.image:
-        run_offline(args.image, config, screen_detector, hud_reader)
+        run_offline(args.image, config, screen_detector, hud_reader, object_detector=object_detector)
     else:
-        run_live(config, screen_detector, hud_reader)
+        run_live(config, screen_detector, hud_reader, object_detector=object_detector)
 
 
 if __name__ == "__main__":
