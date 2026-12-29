@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import heapq
 import math
 from typing import Sequence
 import cv2
@@ -26,20 +27,71 @@ class RayResult:
     clearance: float  # 0.0 (parede imediata) a 1.0 (caminho totalmente livre)
 
 
+Cell = tuple[int, int]  # (coluna, linha) na grade de navegação
+
+
+@dataclass
+class NavGrid:
+    """Grade 2D de navegação. As matrizes são indexadas por [linha, coluna]."""
+
+    walls: np.ndarray  # True onde há parede detectada (sem margem) ou HUD
+    blocked: np.ndarray  # walls + margem do personagem
+    openness: np.ndarray  # distância, em células, até a parede mais próxima
+    start: Cell  # célula do personagem
+
+    @property
+    def cols(self) -> int:
+        return self.blocked.shape[1]
+
+    @property
+    def rows(self) -> int:
+        return self.blocked.shape[0]
+
+
+@dataclass
+class NavPath:
+    """Caminho A* do personagem até o objetivo."""
+
+    cells: list[Cell]
+    waypoint: Cell  # ponto mais distante do trecho inicial alcançável em linha reta
+    direction: tuple[float, float]  # uma das 8 direções que o WASD consegue executar
+
+    @property
+    def goal(self) -> Cell:
+        return self.cells[-1]
+
+
 class VisualNavigator:
-    """LIDAR Visual 2D por 8 raios em OpenCV para detectar paredes e portas abertas."""
+    """Navegação visual em OpenCV: A* local em grade 2D, com LIDAR de 8 raios como reserva."""
+
+    # Faixas da HUD superior e do chat inferior (fração da altura)
+    HUD_TOP = 0.11
+    HUD_BOTTOM = 0.89
+    # Custos inteiros do A*: passo reto, extra da diagonal e penalidade por raspar na parede
+    STRAIGHT_COST = 10
+    DIAGONAL_EXTRA = 4
+    NEAR_WALL_COST = 8
 
     def __init__(
         self,
         work_size: tuple[int, int] = (320, 180),
         start_radius: int = 20,
         max_radius: int = 78,
+        grid_size: tuple[int, int] = (64, 36),
+        wall_fill_ratio: float = 0.25,
+        inflate_cells: int = 1,
+        lookahead_cells: int = 6,
     ) -> None:
         self.work_w, self.work_h = work_size
         self.start_radius = start_radius
         self.max_radius = max_radius
+        self.grid_w, self.grid_h = grid_size
+        self.wall_fill_ratio = wall_fill_ratio
+        self.lookahead_cells = lookahead_cells
+        size = 2 * inflate_cells + 1
+        self._inflate_kernel = np.ones((size, size), dtype=np.uint8)
 
-    def _build_obstacle_mask(
+    def build_obstacle_mask(
         self,
         frame: np.ndarray,
         detections: Sequence[Detection] = (),
@@ -75,14 +127,223 @@ class VisualNavigator:
             mask[y1:y2, x1:x2] = 0
 
         # Marca a HUD superior e a barra de chat inferior como bloqueadas
-        mask[: int(0.11 * self.work_h), :] = 255
-        mask[int(0.89 * self.work_h) :, :] = 255
+        mask[: int(self.HUD_TOP * self.work_h), :] = 255
+        mask[int(self.HUD_BOTTOM * self.work_h) :, :] = 255
 
         return mask
 
-    def scan(self, frame: np.ndarray, detections: Sequence[Detection] = ()) -> list[RayResult]:
+    def build_grid(self, mask: np.ndarray) -> NavGrid:
+        """Reduz a máscara de obstáculos a uma grade compacta com margem ao redor das paredes."""
+        fill = cv2.resize(
+            (mask > 0).astype(np.float32), (self.grid_w, self.grid_h), interpolation=cv2.INTER_AREA
+        )
+        walls = (fill >= self.wall_fill_ratio).astype(np.uint8)
+
+        # A HUD não é parede: bloqueia as próprias linhas, mas não recebe margem. Assim uma saída
+        # colada na borda visível da tela continua alcançável.
+        top = math.ceil(self.HUD_TOP * self.grid_h)
+        bottom = int(self.HUD_BOTTOM * self.grid_h)
+        walls[:top] = 0
+        walls[bottom:] = 0
+        blocked = cv2.dilate(walls, self._inflate_kernel)
+        openness = cv2.distanceTransform(1 - walls, cv2.DIST_L2, 3)
+        for layer in (walls, blocked):
+            layer[:top] = 1
+            layer[bottom:] = 1
+
+        return NavGrid(
+            walls=walls.astype(bool),
+            blocked=blocked.astype(bool),
+            openness=openness,
+            start=(self.grid_w // 2, self.grid_h // 2),
+        )
+
+    def plan_to(
+        self,
+        grid: NavGrid,
+        target: tuple[float, float],
+        clear_radius: int = 0,
+    ) -> NavPath | None:
+        """Caminho até um alvo em coordenadas normalizadas [0..1], ou None se estiver isolado.
+
+        clear_radius libera as células ao redor do alvo quando o próprio alvo desenha contornos
+        na máscara (caso do botão de chão, que não vem do YOLO).
+        """
+        playable = np.flatnonzero(~grid.walls.all(axis=1))
+        if playable.size == 0:
+            return None
+        gx = min(max(int(target[0] * grid.cols), 0), grid.cols - 1)
+        gy = min(max(int(target[1] * grid.rows), int(playable[0])), int(playable[-1]))
+
+        blocked = grid.blocked.copy()
+        # Perto do alvo vale a parede real, sem margem: loot encostado no muro é alcançável
+        near = self._window(gx, gy, 2)
+        blocked[near] = grid.walls[near]
+        if clear_radius > 0:
+            blocked[self._window(gx, gy, clear_radius)] = False
+            # A janela pode ter invadido as linhas da HUD
+            blocked[: playable[0]] = True
+            blocked[playable[-1] + 1 :] = True
+
+        reachable = self._reachable_from(blocked, grid.start)
+        if not reachable[gy, gx]:
+            return None
+        return self._make_path(grid, blocked, (gx, gy))
+
+    def plan_explore(
+        self,
+        grid: NavGrid,
+        preferred: tuple[float, float] = (0.3, -0.95),
+        current_heading: tuple[float, float] | None = None,
+        min_distance: float = 7.0,
+    ) -> NavPath | None:
+        """Caminho até a borda ou área aberta alcançável que melhor segue a direção de exploração.
+
+        min_distance descarta destinos na área em volta do personagem, que é apagada da máscara
+        e por isso sempre parece livre.
+        """
+        reachable = self._reachable_from(grid.blocked, grid.start)
+        ys, xs = np.nonzero(reachable)
+        vx = (xs - grid.start[0]).astype(np.float32)
+        vy = (ys - grid.start[1]).astype(np.float32)
+        dist = np.hypot(vx, vy)
+        far = dist >= min_distance
+        if not far.any():
+            return None
+        xs, ys, vx, vy, dist = xs[far], ys[far], vx[far], vy[far], dist[far]
+        ux, uy = vx / dist, vy / dist
+
+        pn = math.hypot(*preferred) or 1.0
+        pref_dot = (ux * preferred[0] + uy * preferred[1]) / pn
+        heading = current_heading if current_heading is not None else preferred
+        hn = math.hypot(*heading) or 1.0
+        head_dot = (ux * heading[0] + uy * heading[1]) / hn
+
+        # Sair pela borda da tela revela mapa novo; dentro da sala, prefere o ponto mais aberto
+        playable = np.flatnonzero(~grid.walls.all(axis=1))
+        border = (xs == 0) | (xs == grid.cols - 1) | (ys == playable[0]) | (ys == playable[-1])
+        # Satura na meia altura visível para não favorecer diagonais e laterais, que são mais longas
+        half_height = max(1.0, playable.size / 2)
+        score = (
+            1.2 * np.minimum(dist / half_height, 1.0)
+            + 0.30 * pref_dot
+            + 0.65 * head_dot
+            - 0.85 * (head_dot < -0.5)
+            + 0.40 * border
+            + 0.25 * np.minimum(grid.openness[ys, xs] / 5.0, 1.0)
+        )
+        best = int(np.argmax(score))
+        return self._make_path(grid, grid.blocked, (int(xs[best]), int(ys[best])))
+
+    @staticmethod
+    def _window(cx: int, cy: int, radius: int) -> tuple[slice, slice]:
+        return (
+            slice(max(0, cy - radius), cy + radius + 1),
+            slice(max(0, cx - radius), cx + radius + 1),
+        )
+
+    @staticmethod
+    def _reachable_from(blocked: np.ndarray, start: Cell) -> np.ndarray:
+        """Células ligadas ao personagem. Evita rodar o A* inteiro para um alvo isolado.
+
+        Conectividade 4 equivale ao A* em 8 direções porque ele não corta quinas.
+        """
+        if blocked[start[1], start[0]]:
+            return np.zeros_like(blocked)
+        _, labels = cv2.connectedComponents((~blocked).astype(np.uint8), connectivity=4)
+        return labels == labels[start[1], start[0]]
+
+    def _make_path(self, grid: NavGrid, blocked: np.ndarray, goal: Cell) -> NavPath | None:
+        cells = self._astar(blocked, grid.openness, grid.start, goal)
+        if cells is None:
+            return None
+        if len(cells) == 1:
+            return NavPath(cells=cells, waypoint=goal, direction=(0.0, 0.0))
+
+        waypoint = cells[1]
+        for cell in cells[2 : self.lookahead_cells + 1]:
+            if not self._line_is_free(blocked, grid.start, cell):
+                break
+            waypoint = cell
+
+        # O WASD só anda em 8 direções. Se a direção arredondada bater numa quina, usa o primeiro
+        # passo do caminho, que é sempre livre.
+        sx, sy = grid.start
+        angle = math.atan2(waypoint[1] - sy, waypoint[0] - sx)
+        octant = round(angle / (math.pi / 4)) * (math.pi / 4)
+        step = (round(math.cos(octant)), round(math.sin(octant)))
+        if not self._line_is_free(blocked, grid.start, (sx + 2 * step[0], sy + 2 * step[1])):
+            step = (cells[1][0] - sx, cells[1][1] - sy)
+        norm = math.hypot(*step)
+        return NavPath(cells=cells, waypoint=waypoint, direction=(step[0] / norm, step[1] / norm))
+
+    @staticmethod
+    def _line_is_free(blocked: np.ndarray, a: Cell, b: Cell) -> bool:
+        """Testa a linha reta entre duas células, sem passar entre quinas na diagonal."""
+        rows, cols = blocked.shape
+        if not (0 <= b[0] < cols and 0 <= b[1] < rows):
+            return False
+        steps = max(abs(b[0] - a[0]), abs(b[1] - a[1]))
+        px, py = a
+        for i in range(1, steps + 1):
+            x = round(a[0] + (b[0] - a[0]) * i / steps)
+            y = round(a[1] + (b[1] - a[1]) * i / steps)
+            if blocked[y, x] or blocked[py, x] or blocked[y, px]:
+                return False
+            px, py = x, y
+        return True
+
+    @classmethod
+    def _astar(cls, blocked: np.ndarray, openness: np.ndarray, start: Cell, goal: Cell) -> list[Cell] | None:
+        """A* em 8 direções sem cortar quinas, com preferência por passar longe das paredes."""
+        # Borda bloqueada de 1 célula dispensa checar limites; bytes são rápidos de indexar
+        wall = np.pad(blocked, 1, constant_values=True).astype(np.uint8).tobytes()
+        near_wall = np.pad(openness < 3.0, 1).astype(np.uint8) * cls.NEAR_WALL_COST
+        extra = near_wall.tobytes()
+        stride = blocked.shape[1] + 2
+        src = (start[1] + 1) * stride + start[0] + 1
+        dst = (goal[1] + 1) * stride + goal[0] + 1
+        gx, gy = goal[0] + 1, goal[1] + 1
+        straight, diag_extra = cls.STRAIGHT_COST, cls.DIAGONAL_EXTRA
+        diagonal = straight + diag_extra
+        moves = (
+            (1, 0, 0, straight), (-1, 0, 0, straight), (stride, 0, 0, straight), (-stride, 0, 0, straight),
+            (stride + 1, stride, 1, diagonal), (stride - 1, stride, -1, diagonal),
+            (-stride + 1, -stride, 1, diagonal), (-stride - 1, -stride, -1, diagonal),
+        )
+
+        cost = {src: 0}
+        parent = {src: src}
+        closed = bytearray(len(wall))
+        heap = [(0, src)]
+        while heap:
+            _, node = heapq.heappop(heap)
+            if closed[node]:
+                continue
+            if node == dst:
+                path = [node]
+                while node != src:
+                    node = parent[node]
+                    path.append(node)
+                return [(n % stride - 1, n // stride - 1) for n in reversed(path)]
+            closed[node] = 1
+            base = cost[node]
+            for offset, side_a, side_b, move_cost in moves:
+                nxt = node + offset
+                if wall[nxt] or closed[nxt] or (side_a and (wall[node + side_a] or wall[node + side_b])):
+                    continue
+                new_cost = base + move_cost + extra[nxt]
+                if new_cost < cost.get(nxt, 1 << 30):
+                    cost[nxt] = new_cost
+                    parent[nxt] = node
+                    dx = abs(nxt % stride - gx)
+                    dy = abs(nxt // stride - gy)
+                    far, short = (dx, dy) if dx > dy else (dy, dx)
+                    heapq.heappush(heap, (new_cost + straight * far + diag_extra * short, nxt))
+        return None
+
+    def scan(self, mask: np.ndarray) -> list[RayResult]:
         """Dispara 8 raios a partir do centro (pés do personagem) e retorna o espaço livre [0..1]."""
-        mask = self._build_obstacle_mask(frame, detections)
         cx = self.work_w // 2
         cy = self.work_h // 2
         span = max(1, self.max_radius - self.start_radius)

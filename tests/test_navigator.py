@@ -1,0 +1,199 @@
+import math
+import time
+
+import numpy as np
+import pytest
+
+from src.vision.detector import Detection
+from src.vision.navigator import RAY_DIRECTIONS, NavGrid, NavPath, VisualNavigator
+from tests.scenes import CLOSED_ROOM, L_WALL, WIDTH, Rect, make_frame, normalized
+
+MAX_MS_PER_FRAME = 3.0
+
+
+@pytest.fixture
+def nav() -> VisualNavigator:
+    return VisualNavigator()
+
+
+def grid_for(nav: VisualNavigator, walls: list[Rect]) -> NavGrid:
+    return nav.build_grid(nav.build_obstacle_mask(make_frame(walls)))
+
+
+def assert_walkable(grid: NavGrid, path: NavPath) -> None:
+    """Caminho contínuo, sem atravessar parede nem cortar quina."""
+    assert path.cells[0] == grid.start
+    for (ax, ay), (bx, by) in zip(path.cells, path.cells[1:]):
+        assert max(abs(bx - ax), abs(by - ay)) == 1
+        assert not grid.walls[by, bx]
+        assert not grid.walls[ay, bx] and not grid.walls[by, ax]
+
+
+def test_grade_compacta_com_margem_nas_paredes(nav: VisualNavigator) -> None:
+    mask = np.zeros((180, 320), dtype=np.uint8)
+    mask[100:105, 50:55] = 255  # exatamente a célula (10, 20)
+    grid = nav.build_grid(mask)
+
+    assert grid.blocked.shape == (36, 64)
+    assert np.argwhere(grid.walls[4:32]).tolist() == [[16, 10]]
+    assert grid.blocked[19:22, 9:12].all()
+    assert grid.blocked[4:32].sum() == 9
+
+
+def test_hud_bloqueada_sem_margem(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, [])
+    assert grid.blocked[:4].all() and grid.blocked[32:].all()
+    assert not grid.blocked[4:32].any()
+
+
+def test_corredor_aberto_segue_reto(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, [(0, 240, 1280, 270), (0, 450, 1280, 480)])
+    path = nav.plan_to(grid, normalized(1150, 360))
+
+    assert path is not None
+    assert_walkable(grid, path)
+    assert path.direction == pytest.approx((1.0, 0.0))
+    assert {row for _, row in path.cells} == {grid.start[1]}
+
+
+def test_contorna_muro_em_l(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, L_WALL)
+    path = nav.plan_to(grid, normalized(1000, 440))
+
+    assert path is not None
+    assert_walkable(grid, path)
+    # O alvo está à direita e abaixo, mas a saída é por cima do muro ou pela ponta esquerda
+    straight_steps = max(abs(path.goal[0] - grid.start[0]), abs(path.goal[1] - grid.start[1]))
+    assert len(path.cells) - 1 > straight_steps
+    assert min(y for _, y in path.cells) < 8 or min(x for x, _ in path.cells) < 25
+
+
+def test_atravessa_porta_deslocada(nav: VisualNavigator) -> None:
+    # Muro horizontal acima do personagem com porta só entre x=900 e x=1040
+    grid = grid_for(nav, [(0, 220, 900, 250), (1040, 220, 1280, 250)])
+    path = nav.plan_to(grid, normalized(640, 120))
+
+    assert path is not None
+    assert_walkable(grid, path)
+    crossing = [x for x, y in path.cells if y == 11]
+    assert crossing and all(900 / 20 < x < 1040 / 20 for x in crossing)
+
+
+def test_contorna_pilar(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, [(760, 310, 840, 410)])
+    path = nav.plan_to(grid, normalized(1000, 360))
+    assert path is not None
+    assert_walkable(grid, path)
+    assert len({y for _, y in path.cells}) > 1
+
+
+def test_alvo_isolado_retorna_none(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, CLOSED_ROOM)
+    assert nav.plan_to(grid, normalized(1100, 360)) is None
+    assert nav.plan_to(grid, normalized(780, 360)) is not None
+
+
+def test_alvo_sob_a_hud_usa_celula_visivel_mais_proxima(nav: VisualNavigator) -> None:
+    path = nav.plan_to(grid_for(nav, []), normalized(640, 10))
+    assert path is not None
+    assert path.goal == (32, 4)
+
+
+def test_loot_encostado_na_parede_e_alcancavel(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, [(900, 100, 940, 640)])
+    free_next_to_wall = min(x for x in range(32, 64) if grid.walls[18, x]) - 1
+    assert grid.blocked[18, free_next_to_wall]  # dentro da margem
+    path = nav.plan_to(grid, ((free_next_to_wall + 0.5) / 64, 18.5 / 36))
+    assert path is not None
+    assert_walkable(grid, path)
+
+
+def test_contornos_do_botao_de_chao_nao_o_isolam(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, [(880, 340, 920, 380)])
+    assert nav.plan_to(grid, normalized(900, 360)) is None
+    assert nav.plan_to(grid, normalized(900, 360), clear_radius=2) is not None
+
+
+def test_direcao_sempre_executavel_pelo_wasd(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, L_WALL)
+    checked = 0
+    for x in range(40, WIDTH, 80):
+        for y in range(100, 640, 60):
+            path = nav.plan_to(grid, normalized(x, y))
+            if path is None or len(path.cells) == 1:
+                continue
+            checked += 1
+            assert any(math.dist(path.direction, ray) < 1e-3 for ray in RAY_DIRECTIONS)
+            sx, sy = grid.start
+            assert not grid.blocked[sy + round(path.direction[1]), sx + round(path.direction[0])]
+    assert checked > 50
+
+
+def test_exploracao_vai_ate_a_borda_preferida(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, [])
+    up = nav.plan_explore(grid, preferred=(0.0, -1.0), current_heading=(0.0, -1.0))
+    right = nav.plan_explore(grid, preferred=(1.0, 0.0), current_heading=(1.0, 0.0))
+    assert up is not None and up.goal[1] == 4
+    assert right is not None and right.goal[0] == 63
+
+
+def test_exploracao_sai_pela_unica_porta(nav: VisualNavigator) -> None:
+    # Sala fechada com abertura só no lado direito, longe da direção preferida
+    walls = CLOSED_ROOM[:3] + [(850, 160, 880, 300), (850, 440, 880, 560)]
+    grid = grid_for(nav, walls)
+    path = nav.plan_explore(grid, preferred=(0.3, -0.95))
+    assert path is not None
+    assert_walkable(grid, path)
+    # O destino fica fora da sala, então o caminho cruza a parede direita pela abertura
+    exit_row = next(y for x, y in path.cells if x == 43)
+    assert 300 / 20 <= exit_row < 440 / 20
+
+
+def test_exploracao_sem_espaco_retorna_none(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, [(530, 230, 750, 250), (530, 450, 750, 470), (530, 230, 550, 470), (730, 230, 750, 470)])
+    assert nav.plan_explore(grid) is None
+
+
+def _serpentine() -> list[Rect]:
+    """Muros alternados que obrigam o A* a percorrer quase a grade inteira."""
+    walls: list[Rect] = []
+    for i, x in enumerate(range(100, 1200, 140)):
+        if abs(x - 640) < 100:
+            continue
+        walls.append((x, 80, x + 20, 540) if i % 2 else (x, 180, x + 20, 640))
+    return walls
+
+
+@pytest.mark.parametrize(
+    ("walls", "target"),
+    [
+        pytest.param([], (1270, 100), id="aberto"),
+        pytest.param(L_WALL, (1000, 440), id="muro_em_l"),
+        pytest.param(_serpentine(), (1270, 600), id="labirinto"),
+        pytest.param(CLOSED_ROOM, (1100, 360), id="inalcancavel"),
+    ],
+)
+def test_planejamento_abaixo_de_3ms(nav: VisualNavigator, walls: list[Rect], target: tuple[int, int]) -> None:
+    mask = nav.build_obstacle_mask(make_frame(walls))
+    if walls is not CLOSED_ROOM:
+        assert nav.plan_to(nav.build_grid(mask), normalized(*target)) is not None
+
+    def median_ms(plan) -> float:
+        samples = []
+        for _ in range(60):
+            begin = time.perf_counter()
+            plan(nav.build_grid(mask))
+            samples.append((time.perf_counter() - begin) * 1000)
+        return float(np.median(samples))
+
+    # Grade + busca de um frame. A mediana evita falso negativo por pausa do sistema operacional.
+    assert median_ms(lambda g: nav.plan_to(g, normalized(*target))) < MAX_MS_PER_FRAME
+    assert median_ms(nav.plan_explore) < MAX_MS_PER_FRAME
+
+
+def test_deteccoes_nao_viram_obstaculo(nav: VisualNavigator) -> None:
+    frame = make_frame([(860, 300, 940, 420)])
+    enemy = Detection("enemy", 0.9, 855, 295, 945, 425)
+    assert nav.plan_to(nav.build_grid(nav.build_obstacle_mask(frame)), normalized(900, 360)) is None
+    grid = nav.build_grid(nav.build_obstacle_mask(frame, [enemy]))
+    assert nav.plan_to(grid, normalized(900, 360)) is not None

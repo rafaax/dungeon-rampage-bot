@@ -1,0 +1,111 @@
+import numpy as np
+import pytest
+
+from src.config import load_config
+from src.fsm import micro
+from src.fsm.micro import MicroFSM
+from src.fsm.states import MicroState
+from src.input.controller import InputController
+from src.vision.detector import Detection
+from src.vision.hud import HudState
+from tests.scenes import CLOSED_ROOM, L_WALL, make_frame
+
+
+class FakeDetector:
+    def __init__(self, detections: list[Detection]) -> None:
+        self.detections = detections
+
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        return self.detections
+
+
+class FakeScreens:
+    def __init__(self, switch: tuple[int, int, float] | None = None) -> None:
+        self.switch = switch
+
+    def find_template(self, frame: np.ndarray, name: str, threshold: float) -> tuple[int, int, float] | None:
+        return self.switch
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    fake = Clock()
+    monkeypatch.setattr(micro, "time", fake)
+    return fake
+
+
+def make_fsm(detections: list[Detection], switch: tuple[int, int, float] | None = None) -> MicroFSM:
+    config = load_config()
+    controller = InputController(config["controls"], dry_run=True)
+    fsm = MicroFSM(config, FakeDetector(detections), controller, FakeScreens(switch))  # type: ignore[arg-type]
+    # O frame sintético é estático; o travamento real tem detector próprio
+    fsm.stuck_detector.update = lambda frame, moving: False  # type: ignore[method-assign]
+    return fsm
+
+
+def box(label: str, x: int, y: int) -> Detection:
+    return Detection(label, 0.9, x - 20, y - 20, x + 20, y + 20)
+
+
+HUD = HudState(hp_ratio=1.0, mana_ratio=1.0, rampage_ratio=0.0, rampage_ready=False)
+
+
+@pytest.mark.parametrize(
+    ("detections", "switch", "state"),
+    [
+        ([box("enemy", 1000, 360)], None, MicroState.CHASE),
+        ([box("loot", 1000, 360)], None, MicroState.COLLECT_LOOT),
+        ([], (1000, 360, 0.9), MicroState.STEP_ON_SWITCH),
+    ],
+)
+def test_contorna_muro_em_vez_de_andar_contra_ele(
+    clock: Clock, detections: list[Detection], switch: tuple[int, int, float] | None, state: MicroState
+) -> None:
+    fsm = make_fsm(detections, switch)
+    fsm.step(make_frame(L_WALL), HUD)
+    assert fsm.state == state
+    # Alvo exatamente à direita, atrás do muro: o desvio curto é por cima
+    assert "w" in fsm.controller._held_keys
+    assert "s" not in fsm.controller._held_keys
+
+
+@pytest.mark.parametrize(
+    ("detections", "switch", "state"),
+    [
+        ([box("enemy", 1100, 360)], None, MicroState.CHASE),
+        ([box("loot", 1100, 360)], None, MicroState.COLLECT_LOOT),
+        ([], (1100, 360, 0.9), MicroState.STEP_ON_SWITCH),
+    ],
+)
+def test_desiste_de_alvo_isolado_e_explora(
+    clock: Clock, detections: list[Detection], switch: tuple[int, int, float] | None, state: MicroState
+) -> None:
+    fsm = make_fsm(detections, switch)
+    frame = make_frame(CLOSED_ROOM)
+    fsm.step(frame, HUD)
+    assert fsm.state == state
+    assert fsm.controller._held_keys  # reserva pelos raios mantém o personagem em movimento
+
+    for _ in range(33):
+        clock.now += 0.05
+        fsm.step(frame, HUD)
+    assert fsm.state == MicroState.EXPLORE
+
+    clock.now += 4.0
+    fsm.step(frame, HUD)
+    assert fsm.state == state  # volta a tentar depois da pausa
+
+
+def test_explora_ate_a_saida(clock: Clock) -> None:
+    fsm = make_fsm([])
+    fsm.step(make_frame([]), HUD)
+    assert fsm.state == MicroState.EXPLORE
+    assert fsm.controller._held_keys == {"w"}
