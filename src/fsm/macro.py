@@ -24,11 +24,13 @@ class MacroFSM:
         hud_reader: HudReader,
         object_detector: ObjectDetector,
         controller: InputController,
+        macro_only: bool = False,
     ) -> None:
         self.config = config
         self.screen_detector = screen_detector
         self.hud_reader = hud_reader
         self.controller = controller
+        self.macro_only = macro_only
         self.micro = MicroFSM(config, object_detector, controller)
 
         prog = config["progression"]
@@ -39,8 +41,16 @@ class MacroFSM:
 
         self.metrics = SessionMetrics(dungeon_index=prog["start_dungeon_index"])
         self.state = MacroState.IDLE
+        self._next_action_at: float = 0.0
+        self._outcome_recorded: bool = False
 
-    def step(self, frame: np.ndarray, region: WindowRegion) -> None:
+    def _can_act(self) -> bool:
+        return time.monotonic() >= self._next_action_at
+
+    def _set_cooldown(self, seconds: float) -> None:
+        self._next_action_at = time.monotonic() + seconds
+
+    def step(self, frame: np.ndarray, region: WindowRegion) -> GameScreen:
         screen = self.screen_detector.detect_screen(frame)
 
         if screen == GameScreen.TOWN:
@@ -56,97 +66,157 @@ class MacroFSM:
         elif screen == GameScreen.IN_DUNGEON:
             self._handle_in_dungeon(frame)
 
+        return screen
+
     def _handle_town(self, frame: np.ndarray, region: WindowRegion) -> None:
         self.state = MacroState.TOWN
+        self._outcome_recorded = False
         self.controller.release_all()
+        if not self._can_act():
+            return
         battle_btn = self.screen_detector.find_template(frame, "town_battle_btn")
         if battle_btn:
+            logger.info("TOWN -> clicando em BATTLE!")
             self.controller.click_pixel(region, battle_btn[0], battle_btn[1])
-            time.sleep(0.5)
+            self._set_cooldown(1.2)
 
     def _handle_world_map(self, region: WindowRegion) -> None:
         self.state = MacroState.SELECT_DUNGEON
+        self._outcome_recorded = False
         self.controller.release_all()
+        if not self._can_act():
+            return
         node = self.dungeon_nodes[self.metrics.dungeon_index]
         nx, ny = node["map_pos"]
-        logger.info("Selecionando dungeon [%d]: %s", self.metrics.dungeon_index, node["name"])
+        logger.info("WORLD_MAP -> selecionando dungeon [%d]: %s", self.metrics.dungeon_index, node["name"])
         self.controller.click_normalized(region, nx, ny)
-        time.sleep(0.5)
+        self._set_cooldown(1.0)
+
+    @staticmethod
+    def _is_checkbox_checked(frame: np.ndarray, cx: int, cy: int) -> bool:
+        """Verifica se há pixels claros (checkmark) dentro da caixa de seleção."""
+        import cv2
+
+        h, w = frame.shape[:2]
+        r = max(4, int(0.008 * h))
+        y1, y2 = max(0, cy - r), min(h, cy + r)
+        x1, x2 = max(0, cx - r), min(w, cx + r)
+        patch = frame[y1:y2, x1:x2]
+        if patch.size == 0:
+            return False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        return float((hsv[:, :, 2] > 150).mean()) > 0.05
 
     def _handle_dungeon_confirm(self, frame: np.ndarray, region: WindowRegion) -> None:
         self.state = MacroState.CONFIRM_SOLO_AND_START
         self.controller.release_all()
+        if not self._can_act():
+            return
 
-        # Garante modo solo: marca 'PLAY WITH FRIENDS ONLY' clicando no checkbox à direita
-        unchecked = self.screen_detector.find_template(
+        # Garante modo solo: localiza o checkbox de 'PLAY WITH FRIENDS ONLY' e verifica se está marcado
+        checkbox = self.screen_detector.find_template(
             frame,
             "friends_only_unchecked",
-            threshold=0.90,
+            threshold=0.75,
             anchor=(0.93, 0.5),
         )
-        if unchecked:
-            logger.info("Marcando PLAY WITH FRIENDS ONLY")
-            self.controller.click_pixel(region, unchecked[0], unchecked[1])
-            time.sleep(0.3)
+        if checkbox and not self._is_checkbox_checked(frame, checkbox[0], checkbox[1]):
+            logger.info("DUNGEON_CONFIRM -> marcando PLAY WITH FRIENDS ONLY")
+            self.controller.click_pixel(region, checkbox[0], checkbox[1])
+            self._set_cooldown(0.6)
             return
 
         battle_btn = self.screen_detector.find_template(frame, "dungeon_confirm_battle")
         if battle_btn:
+            logger.info("DUNGEON_CONFIRM -> iniciando dungeon solo (BATTLE)")
             self.metrics.run_started_at = time.monotonic()
+            self._outcome_recorded = False
             self.controller.click_pixel(region, battle_btn[0], battle_btn[1])
-            time.sleep(1.0)
+            self._set_cooldown(2.0)
 
     def _handle_in_dungeon(self, frame: np.ndarray) -> None:
         self.state = MacroState.RUNNING_DUNGEON
+        self._outcome_recorded = False
         hud = self.hud_reader.read(frame)
+        if self.macro_only:
+            return
         self.micro.step(frame, hud)
 
     def _handle_defeat(self, frame: np.ndarray, region: WindowRegion) -> None:
         self.state = MacroState.HANDLE_DEFEAT
         self.controller.release_all()
 
-        exit_btn = self.screen_detector.find_template(frame, "exit_to_town_btn", threshold=0.92)
-        if not exit_btn:
-            return
-
-        self.metrics.total_deaths += 1
-        self.metrics.consecutive_deaths += 1
-        self.metrics.consecutive_wins = 0
-
-        if self.metrics.consecutive_deaths >= self.max_consecutive_deaths and self.metrics.dungeon_index > 0:
-            self.metrics.dungeon_index -= 1
-            self.metrics.consecutive_deaths = 0
+        if not self._outcome_recorded:
+            self._outcome_recorded = True
+            self.metrics.total_deaths += 1
+            self.metrics.consecutive_deaths += 1
+            self.metrics.consecutive_wins = 0
             logger.warning(
-                "Mortes consecutivas atingidas. Recuando para dungeon [%d]: %s",
-                self.metrics.dungeon_index,
-                self.dungeon_nodes[self.metrics.dungeon_index]["name"],
+                "KNOCKED_OUT -> derrota registrada (seguidas: %d/%d)",
+                self.metrics.consecutive_deaths,
+                self.max_consecutive_deaths,
             )
 
-        # Nunca clicar em USE (revive bomb) ou gemas; sempre sair para a cidade
-        self.controller.click_pixel(region, exit_btn[0], exit_btn[1])
-        time.sleep(1.0)
+            if self.metrics.consecutive_deaths >= self.max_consecutive_deaths and self.metrics.dungeon_index > 0:
+                self.metrics.dungeon_index -= 1
+                self.metrics.consecutive_deaths = 0
+                self.metrics.farming_mode = True
+                logger.warning(
+                    "Mortes consecutivas atingidas. Entrando em modo farm na dungeon [%d]: %s",
+                    self.metrics.dungeon_index,
+                    self.dungeon_nodes[self.metrics.dungeon_index]["name"],
+                )
+
+        if not self._can_act():
+            return
+
+        # Nunca clicar em USE (revive bomb) ou gemas; sempre aguardar EXIT TO TOWN ficar verde
+        exit_btn = self.screen_detector.find_template(frame, "exit_to_town_btn", threshold=0.92)
+        if exit_btn:
+            logger.info("KNOCKED_OUT -> clicando em EXIT TO TOWN")
+            self.controller.click_pixel(region, exit_btn[0], exit_btn[1])
+            self._set_cooldown(2.0)
 
     def _handle_victory(self, frame: np.ndarray, region: WindowRegion) -> None:
         self.state = MacroState.HANDLE_VICTORY
         self.controller.release_all()
 
-        self.metrics.total_wins += 1
-        self.metrics.consecutive_wins += 1
-        self.metrics.consecutive_deaths = 0
-
-        if (
-            self.metrics.consecutive_wins >= self.wins_before_retry_higher
-            and self.metrics.dungeon_index < len(self.dungeon_nodes) - 1
-        ):
-            self.metrics.dungeon_index += 1
-            self.metrics.consecutive_wins = 0
+        if not self._outcome_recorded:
+            self._outcome_recorded = True
+            self.metrics.total_wins += 1
+            self.metrics.consecutive_wins += 1
+            self.metrics.consecutive_deaths = 0
             logger.info(
-                "Farm consistente atingido. Avançando para dungeon [%d]: %s",
+                "VICTORY -> vitória registrada (seguidas: %d/%d | farm=%s)",
+                self.metrics.consecutive_wins,
+                self.wins_before_retry_higher,
+                self.metrics.farming_mode,
+            )
+
+            if self.metrics.farming_mode and self.metrics.consecutive_wins >= self.wins_before_retry_higher:
+                self.metrics.farming_mode = False
+                self.metrics.consecutive_wins = 0
+                logger.info("Meta de farm atingida. Pronto para avançar de dungeon via NEXT.")
+
+        if not self._can_act():
+            return
+
+        # Só age quando a tela de resumo pós-vitória (com botão NEXT) estiver visível
+        continue_btn = self.screen_detector.find_template(frame, "victory_continue_btn", threshold=0.75)
+        if not continue_btn:
+            return
+
+        if self.metrics.farming_mode:
+            logger.info("VICTORY (modo farm) -> pressionando ESC para voltar e repetir a mesma dungeon")
+            self.controller.press("esc")
+            self._set_cooldown(1.5)
+        else:
+            if self.metrics.dungeon_index < len(self.dungeon_nodes) - 1:
+                self.metrics.dungeon_index += 1
+            logger.info(
+                "VICTORY -> clicando em NEXT para avançar para dungeon [%d]: %s",
                 self.metrics.dungeon_index,
                 self.dungeon_nodes[self.metrics.dungeon_index]["name"],
             )
-
-        continue_btn = self.screen_detector.find_template(frame, "victory_continue_btn")
-        if continue_btn:
             self.controller.click_pixel(region, continue_btn[0], continue_btn[1])
-            time.sleep(1.0)
+            self._set_cooldown(2.0)
