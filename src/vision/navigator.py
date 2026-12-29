@@ -26,18 +26,50 @@ class RayResult:
     clearance: float  # 0.0 (parede imediata) a 1.0 (caminho totalmente livre)
 
 
+Cell = tuple[int, int]  # (coluna, linha) na grade de navegação
+
+
+@dataclass
+class NavGrid:
+    """Grade 2D de navegação. As matrizes são indexadas por [linha, coluna]."""
+
+    walls: np.ndarray  # True onde há parede detectada (sem margem) ou HUD
+    blocked: np.ndarray  # walls + margem do personagem
+    openness: np.ndarray  # distância, em células, até a parede mais próxima
+    start: Cell  # célula do personagem
+
+    @property
+    def cols(self) -> int:
+        return self.blocked.shape[1]
+
+    @property
+    def rows(self) -> int:
+        return self.blocked.shape[0]
+
+
 class VisualNavigator:
     """LIDAR Visual 2D por 8 raios em OpenCV para detectar paredes e portas abertas."""
+
+    # Faixas da HUD superior e do chat inferior (fração da altura)
+    HUD_TOP = 0.11
+    HUD_BOTTOM = 0.89
 
     def __init__(
         self,
         work_size: tuple[int, int] = (320, 180),
         start_radius: int = 20,
         max_radius: int = 78,
+        grid_size: tuple[int, int] = (64, 36),
+        wall_fill_ratio: float = 0.25,
+        inflate_cells: int = 1,
     ) -> None:
         self.work_w, self.work_h = work_size
         self.start_radius = start_radius
         self.max_radius = max_radius
+        self.grid_w, self.grid_h = grid_size
+        self.wall_fill_ratio = wall_fill_ratio
+        size = 2 * inflate_cells + 1
+        self._inflate_kernel = np.ones((size, size), dtype=np.uint8)
 
     def build_obstacle_mask(
         self,
@@ -75,10 +107,36 @@ class VisualNavigator:
             mask[y1:y2, x1:x2] = 0
 
         # Marca a HUD superior e a barra de chat inferior como bloqueadas
-        mask[: int(0.11 * self.work_h), :] = 255
-        mask[int(0.89 * self.work_h) :, :] = 255
+        mask[: int(self.HUD_TOP * self.work_h), :] = 255
+        mask[int(self.HUD_BOTTOM * self.work_h) :, :] = 255
 
         return mask
+
+    def build_grid(self, mask: np.ndarray) -> NavGrid:
+        """Reduz a máscara de obstáculos a uma grade compacta com margem ao redor das paredes."""
+        fill = cv2.resize(
+            (mask > 0).astype(np.float32), (self.grid_w, self.grid_h), interpolation=cv2.INTER_AREA
+        )
+        walls = (fill >= self.wall_fill_ratio).astype(np.uint8)
+
+        # A HUD não é parede: bloqueia as próprias linhas, mas não recebe margem. Assim uma saída
+        # colada na borda visível da tela continua alcançável.
+        top = math.ceil(self.HUD_TOP * self.grid_h)
+        bottom = int(self.HUD_BOTTOM * self.grid_h)
+        walls[:top] = 0
+        walls[bottom:] = 0
+        blocked = cv2.dilate(walls, self._inflate_kernel)
+        openness = cv2.distanceTransform(1 - walls, cv2.DIST_L2, 3)
+        for layer in (walls, blocked):
+            layer[:top] = 1
+            layer[bottom:] = 1
+
+        return NavGrid(
+            walls=walls.astype(bool),
+            blocked=blocked.astype(bool),
+            openness=openness,
+            start=(self.grid_w // 2, self.grid_h // 2),
+        )
 
     def scan(self, mask: np.ndarray) -> list[RayResult]:
         """Dispara 8 raios a partir do centro (pés do personagem) e retorna o espaço livre [0..1]."""
