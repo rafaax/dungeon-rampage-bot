@@ -52,13 +52,16 @@ def annotate_frame(
 
     if screen == GameScreen.DUNGEON_CONFIRM:
         chk = screen_detector.find_template(
-            frame, "friends_only_unchecked", threshold=0.90, anchor=(0.93, 0.5)
+            frame, "friends_only_unchecked", threshold=0.75, anchor=(0.93, 0.5)
         )
         if chk:
-            cv2.circle(canvas, (chk[0], chk[1]), 12, (0, 255, 255), 3)
-            status_lines.append("SOLO CHECKBOX: UNCHECKED (bot vai marcar)")
-        else:
-            status_lines.append("SOLO CHECKBOX: OK")
+            h, w = frame.shape[:2]
+            r = max(4, int(0.008 * h))
+            patch = frame[max(0, chk[1] - r):min(h, chk[1] + r), max(0, chk[0] - r):min(w, chk[0] + r)]
+            checked = patch.size > 0 and float((cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)[:, :, 2] > 150).mean()) > 0.05
+            color = (0, 255, 0) if checked else (0, 255, 255)
+            cv2.circle(canvas, (chk[0], chk[1]), 12, color, 3)
+            status_lines.append("SOLO CHECKBOX: MARCADO" if checked else "SOLO CHECKBOX: DESMARCADO (bot vai marcar)")
 
     if screen == GameScreen.KNOCKED_OUT:
         btn = screen_detector.find_template(frame, "exit_to_town_btn", threshold=0.92)
