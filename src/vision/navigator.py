@@ -190,6 +190,51 @@ class VisualNavigator:
             return None
         return self._make_path(grid, blocked, (gx, gy))
 
+    def plan_explore(
+        self,
+        grid: NavGrid,
+        preferred: tuple[float, float] = (0.3, -0.95),
+        current_heading: tuple[float, float] | None = None,
+        min_distance: float = 7.0,
+    ) -> NavPath | None:
+        """Caminho até a borda ou área aberta alcançável que melhor segue a direção de exploração.
+
+        min_distance descarta destinos na área em volta do personagem, que é apagada da máscara
+        e por isso sempre parece livre.
+        """
+        reachable = self._reachable_from(grid.blocked, grid.start)
+        ys, xs = np.nonzero(reachable)
+        vx = (xs - grid.start[0]).astype(np.float32)
+        vy = (ys - grid.start[1]).astype(np.float32)
+        dist = np.hypot(vx, vy)
+        far = dist >= min_distance
+        if not far.any():
+            return None
+        xs, ys, vx, vy, dist = xs[far], ys[far], vx[far], vy[far], dist[far]
+        ux, uy = vx / dist, vy / dist
+
+        pn = math.hypot(*preferred) or 1.0
+        pref_dot = (ux * preferred[0] + uy * preferred[1]) / pn
+        heading = current_heading if current_heading is not None else preferred
+        hn = math.hypot(*heading) or 1.0
+        head_dot = (ux * heading[0] + uy * heading[1]) / hn
+
+        # Sair pela borda da tela revela mapa novo; dentro da sala, prefere o ponto mais aberto
+        playable = np.flatnonzero(~grid.walls.all(axis=1))
+        border = (xs == 0) | (xs == grid.cols - 1) | (ys == playable[0]) | (ys == playable[-1])
+        # Satura na meia altura visível para não favorecer diagonais e laterais, que são mais longas
+        half_height = max(1.0, playable.size / 2)
+        score = (
+            1.2 * np.minimum(dist / half_height, 1.0)
+            + 0.30 * pref_dot
+            + 0.65 * head_dot
+            - 0.85 * (head_dot < -0.5)
+            + 0.40 * border
+            + 0.25 * np.minimum(grid.openness[ys, xs] / 5.0, 1.0)
+        )
+        best = int(np.argmax(score))
+        return self._make_path(grid, grid.blocked, (int(xs[best]), int(ys[best])))
+
     @staticmethod
     def _window(cx: int, cy: int, radius: int) -> tuple[slice, slice]:
         return (

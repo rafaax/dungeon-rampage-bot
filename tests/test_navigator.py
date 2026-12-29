@@ -129,6 +129,31 @@ def test_direcao_sempre_executavel_pelo_wasd(nav: VisualNavigator) -> None:
     assert checked > 50
 
 
+def test_exploracao_vai_ate_a_borda_preferida(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, [])
+    up = nav.plan_explore(grid, preferred=(0.0, -1.0), current_heading=(0.0, -1.0))
+    right = nav.plan_explore(grid, preferred=(1.0, 0.0), current_heading=(1.0, 0.0))
+    assert up is not None and up.goal[1] == 4
+    assert right is not None and right.goal[0] == 63
+
+
+def test_exploracao_sai_pela_unica_porta(nav: VisualNavigator) -> None:
+    # Sala fechada com abertura só no lado direito, longe da direção preferida
+    walls = CLOSED_ROOM[:3] + [(850, 160, 880, 300), (850, 440, 880, 560)]
+    grid = grid_for(nav, walls)
+    path = nav.plan_explore(grid, preferred=(0.3, -0.95))
+    assert path is not None
+    assert_walkable(grid, path)
+    # O destino fica fora da sala, então o caminho cruza a parede direita pela abertura
+    exit_row = next(y for x, y in path.cells if x == 43)
+    assert 300 / 20 <= exit_row < 440 / 20
+
+
+def test_exploracao_sem_espaco_retorna_none(nav: VisualNavigator) -> None:
+    grid = grid_for(nav, [(530, 230, 750, 250), (530, 450, 750, 470), (530, 230, 550, 470), (730, 230, 750, 470)])
+    assert nav.plan_explore(grid) is None
+
+
 def _serpentine() -> list[Rect]:
     """Muros alternados que obrigam o A* a percorrer quase a grade inteira."""
     walls: list[Rect] = []
@@ -163,6 +188,7 @@ def test_planejamento_abaixo_de_3ms(nav: VisualNavigator, walls: list[Rect], tar
 
     # Grade + busca de um frame. A mediana evita falso negativo por pausa do sistema operacional.
     assert median_ms(lambda g: nav.plan_to(g, normalized(*target))) < MAX_MS_PER_FRAME
+    assert median_ms(nav.plan_explore) < MAX_MS_PER_FRAME
 
 
 def test_deteccoes_nao_viram_obstaculo(nav: VisualNavigator) -> None:
