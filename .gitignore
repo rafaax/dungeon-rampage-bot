@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDEs / Editores
+.vscode/
+.idea/
+.vs/
+
+# Dados locais, logs, prints e modelos pesados
+logs/
+*.log
+dataset/*
+!dataset/.gitkeep
+models/*.pt
+models/*.onnx
+!models/.gitkeep
+*.mp4
+*.avi
+*.mkv
+
+# Sistema
+Thumbs.db
+.DS_Store

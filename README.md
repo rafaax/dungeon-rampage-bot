@@ -1,0 +1,40 @@
+# Dungeon Rampage Bot
+
+Bot externo baseado em visão computacional e Máquina de Estados Hierárquica (FSM) para automatizar fases solo no *Dungeon Rampage* (Steam).
+
+## Arquitetura
+
+O bot opera em um loop contínuo dividido em quatro módulos:
+
+- `src/capture/`: captura de tela em alta taxa de quadros (`dxcam` / `mss`) e rastreamento da janela do jogo.
+- `src/vision/`:
+  - `screens.py`: detecção de telas fixas (`TOWN`, `WORLD_MAP`, `CONFIRM_DUNGEON`, `VICTORY`, `KNOCKED_OUT`) via OpenCV *template matching*.
+  - `hud.py`: leitura de HP, Mana, barra de Rampage (HSV) e Nível/XP.
+  - `detector.py`: detecção de inimigos, loot e obstáculos via YOLO.
+  - `stuck.py`: detecção de travamento em paredes/obstáculos por diferença de frames.
+- `src/fsm/`:
+  - `macro.py`: fluxo fora de combate (cidade, seleção de dungeon, voltar fase em caso de mortes consecutivas, avançar fase após farm).
+  - `micro.py`: fluxo em combate (atacar com `J`/`K`/`L`, recuar/curar com `1`/`2`, coletar loot, explorar e contornar obstáculos).
+- `src/input/`: envio de comandos de teclado e mouse (`pydirectinput`) com proteção de *kill switch* (`F12`).
+
+## Pré-requisitos
+
+- Windows 10/11
+- Python 3.10+
+- *Dungeon Rampage* configurado em modo janela com resolução fixa (padrão `1280x720`)
+
+## Instalação
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+## Execução
+
+```powershell
+python -m src.main
+```
+
+Pressione **`F12`** a qualquer momento para encerrar o bot imediatamente.

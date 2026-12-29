@@ -1,0 +1,49 @@
+window:
+  title: "Dungeon Rampage"
+  expected_width: 1280
+  expected_height: 720
+
+loop:
+  target_fps: 20
+  kill_switch_key: "f12"
+  debug_overlay: true
+
+controls:
+  move_up: "w"
+  move_down: "s"
+  move_left: "a"
+  move_right: "d"
+  weapon_1: "j"
+  weapon_2: "k"
+  weapon_3: "l"
+  potion_1: "1"
+  potion_2: "2"
+  rampage: "space"
+
+# Regiões normalizadas [x1, y1, x2, y2] (0.0 a 1.0) relativas à janela do jogo
+hud_rois:
+  hp_bar: [0.075, 0.040, 0.200, 0.070]
+  mana_bar: [0.075, 0.075, 0.200, 0.105]
+  rampage_bar: [0.875, 0.935, 0.965, 0.980]
+  level_badge: [0.785, 0.015, 0.835, 0.095]
+
+# Coordenadas normalizadas [x, y] dos nós de dungeon na liga atual
+dungeons:
+  league: "ROOKIE LEAGUE"
+  nodes:
+    - name: "Knight Fortress 1-1"
+      map_pos: [0.238, 0.585]
+    - name: "Knight Fortress 1-2"
+      map_pos: [0.195, 0.455]
+
+progression:
+  start_dungeon_index: 1
+  max_consecutive_deaths: 2
+  max_run_duration_seconds: 300
+  wins_before_retry_higher: 3
+
+combat:
+  retreat_hp_threshold: 0.40
+  potion_hp_threshold: 0.35
+  stuck_timeout_seconds: 0.6
+  stuck_diff_threshold: 3.0
