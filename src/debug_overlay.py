@@ -18,6 +18,7 @@ from src.capture.screen import ScreenCapture
 from src.config import load_config
 from src.vision.detector import ObjectDetector
 from src.vision.hud import HudReader
+from src.vision.navigator import VisualNavigator
 from src.vision.screens import GameScreen, ScreenDetector
 
 DETECTION_COLORS: dict[str, tuple[int, int, int]] = {
@@ -40,6 +41,7 @@ def annotate_frame(
     screen_detector: ScreenDetector,
     hud_reader: HudReader,
     object_detector: ObjectDetector | None = None,
+    navigator: VisualNavigator | None = None,
     fps: float = 0.0,
 ) -> np.ndarray:
     canvas = frame.copy()
@@ -58,6 +60,7 @@ def annotate_frame(
         _draw_roi(canvas, rois["mana_bar"], f"MP {hud.mana_ratio:.0%}", (255, 80, 200))
         _draw_roi(canvas, rois["rampage_bar"], f"RAMP {hud.rampage_ratio:.0%}", (0, 180, 255))
 
+    detections = []
     if screen == GameScreen.IN_DUNGEON and object_detector is not None:
         detections = object_detector.detect(frame)
         if detections:
@@ -76,6 +79,26 @@ def annotate_frame(
             enemies = sum(1 for d in detections if d.label == "enemy")
             loots = sum(1 for d in detections if d.label == "loot")
             status_lines.append(f"YOLO: {enemies} enemy | {loots} loot")
+
+    if screen == GameScreen.IN_DUNGEON and navigator is not None:
+        rays = navigator.scan(frame, detections)
+        h, w = canvas.shape[:2]
+        cx, cy = w // 2, h // 2
+        max_len = int(w * 0.16)
+        for ray in rays:
+            length = max(18, int(ray.clearance * max_len))
+            ex = int(cx + ray.dx * length)
+            ey = int(cy + ray.dy * length)
+            color = (0, 230, 80) if ray.clearance >= 0.5 else ((0, 210, 255) if ray.clearance >= 0.28 else (0, 40, 255))
+            cv2.line(canvas, (cx, cy), (ex, ey), color, 2)
+        bx, by = navigator.best_open_direction(rays)
+        cv2.arrowedLine(canvas, (cx, cy), (int(cx + bx * 95), int(cy + by * 95)), (255, 255, 0), 3, tipLength=0.25)
+
+    if screen == GameScreen.IN_DUNGEON:
+        sw = screen_detector.find_template(frame, "floor_switch", threshold=0.72)
+        if sw is not None:
+            cv2.circle(canvas, (sw[0], sw[1]), 18, (255, 0, 255), 3)
+            cv2.putText(canvas, f"SWITCH {sw[2]:.2f}", (sw[0] - 40, max(15, sw[1] - 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
 
     if screen == GameScreen.DUNGEON_CONFIRM:
         chk = screen_detector.find_template(
@@ -113,6 +136,7 @@ def run_live(
     screen_detector: ScreenDetector,
     hud_reader: HudReader,
     object_detector: ObjectDetector | None = None,
+    navigator: VisualNavigator | None = None,
 ) -> None:
     win_cfg = config["window"]
     capture = ScreenCapture(
@@ -139,7 +163,10 @@ def run_live(
             last_t = now
 
             preview = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_LINEAR) if frame.shape[:2] != (720, 1280) else frame
-            vis = annotate_frame(preview, config, screen_detector, hud_reader, object_detector=object_detector, fps=fps_smooth)
+            vis = annotate_frame(
+                preview, config, screen_detector, hud_reader,
+                object_detector=object_detector, navigator=navigator, fps=fps_smooth,
+            )
             cv2.imshow(win_name, vis)
 
             key = cv2.waitKey(1) & 0xFF
@@ -156,12 +183,16 @@ def run_offline(
     screen_detector: ScreenDetector,
     hud_reader: HudReader,
     object_detector: ObjectDetector | None = None,
+    navigator: VisualNavigator | None = None,
 ) -> None:
     frame = cv2.imread(str(image_path))
     if frame is None:
         raise FileNotFoundError(f"Não foi possível abrir a imagem: {image_path}")
 
-    vis = annotate_frame(frame, config, screen_detector, hud_reader, object_detector=object_detector, fps=0.0)
+    vis = annotate_frame(
+        frame, config, screen_detector, hud_reader,
+        object_detector=object_detector, navigator=navigator, fps=0.0,
+    )
     preview = cv2.resize(vis, (1280, 720), interpolation=cv2.INTER_AREA)
     cv2.imshow(f"Debug Offline - {image_path.name}", preview)
     cv2.waitKey(0)
@@ -178,11 +209,12 @@ def main() -> None:
     screen_detector = ScreenDetector(root / "assets" / "templates")
     hud_reader = HudReader(config["hud_rois"])
     object_detector = ObjectDetector(root / "models" / "best.pt")
+    navigator = VisualNavigator()
 
     if args.image:
-        run_offline(args.image, config, screen_detector, hud_reader, object_detector=object_detector)
+        run_offline(args.image, config, screen_detector, hud_reader, object_detector=object_detector, navigator=navigator)
     else:
-        run_live(config, screen_detector, hud_reader, object_detector=object_detector)
+        run_live(config, screen_detector, hud_reader, object_detector=object_detector, navigator=navigator)
 
 
 if __name__ == "__main__":
