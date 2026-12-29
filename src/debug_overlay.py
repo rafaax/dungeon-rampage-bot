@@ -81,7 +81,8 @@ def annotate_frame(
             status_lines.append(f"YOLO: {enemies} enemy | {loots} loot")
 
     if screen == GameScreen.IN_DUNGEON and navigator is not None:
-        rays = navigator.scan(frame, detections)
+        mask = navigator.build_obstacle_mask(frame, detections)
+        rays = navigator.scan(mask)
         h, w = canvas.shape[:2]
         cx, cy = w // 2, h // 2
         max_len = int(w * 0.16)

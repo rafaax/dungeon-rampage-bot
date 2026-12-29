@@ -97,7 +97,8 @@ class MicroFSM:
         else:
             self._enemy_seen_frames = 0
 
-        rays = self.navigator.scan(frame, detections)
+        mask = self.navigator.build_obstacle_mask(frame, detections)
+        rays = self.navigator.scan(mask)
         now = time.monotonic()
 
         # 1. Manobra ativa de desvio de parede (recua brevemente e segue numa nova direção livre)

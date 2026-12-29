@@ -39,7 +39,7 @@ class VisualNavigator:
         self.start_radius = start_radius
         self.max_radius = max_radius
 
-    def _build_obstacle_mask(
+    def build_obstacle_mask(
         self,
         frame: np.ndarray,
         detections: Sequence[Detection] = (),
@@ -80,9 +80,8 @@ class VisualNavigator:
 
         return mask
 
-    def scan(self, frame: np.ndarray, detections: Sequence[Detection] = ()) -> list[RayResult]:
+    def scan(self, mask: np.ndarray) -> list[RayResult]:
         """Dispara 8 raios a partir do centro (pés do personagem) e retorna o espaço livre [0..1]."""
-        mask = self._build_obstacle_mask(frame, detections)
         cx = self.work_w // 2
         cy = self.work_h // 2
         span = max(1, self.max_radius - self.start_radius)
