@@ -41,7 +41,13 @@ def main() -> None:
     kill_key = config["loop"]["kill_switch_key"]
     listener = _start_kill_switch(stop_event, kill_key)
 
-    capture = ScreenCapture(config["window"]["title"])
+    win_cfg = config["window"]
+    capture = ScreenCapture(
+        window_title=win_cfg["title"],
+        process_name=win_cfg.get("process_name"),
+        backend=win_cfg.get("capture_backend", "dxcam"),
+        target_fps=config["loop"]["target_fps"],
+    )
     screen_detector = ScreenDetector(root / "assets" / "templates")
     hud_reader = HudReader(config["hud_rois"])
     object_detector = ObjectDetector(root / "models" / "best.pt")
@@ -66,6 +72,7 @@ def main() -> None:
                 time.sleep(frame_interval - elapsed)
     finally:
         controller.release_all()
+        capture.close()
         listener.stop()
         logger.info("Bot encerrado com segurança.")
 
