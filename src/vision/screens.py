@@ -18,6 +18,8 @@ class GameScreen(Enum):
 # Regiões normalizadas [x1, y1, x2, y2] onde cada template fixo aparece (com folga)
 TEMPLATE_SEARCH_ROIS: dict[str, tuple[float, float, float, float]] = {
     "victory_banner": (0.25, 0.35, 0.75, 0.62),
+    "victory_summary_header": (0.36, 0.00, 0.62, 0.09),
+    "victory_continue_btn": (0.80, 0.55, 1.00, 0.74),
     "knocked_out_panel": (0.74, 0.38, 1.00, 0.58),
     "exit_to_town_btn": (0.74, 0.72, 1.00, 0.88),
     "dungeon_confirm_battle": (0.46, 0.60, 0.72, 0.80),
@@ -86,7 +88,7 @@ class ScreenDetector:
             rx2, ry2 = int(roi[2] * target_w), int(roi[3] * target_h)
             crop = frame[oy1:oy2, ox1:ox2]
             if (orig_w, orig_h) != (target_w, target_h):
-                search_area = cv2.resize(crop, (rx2 - rx1, ry2 - ry1), interpolation=cv2.INTER_LINEAR)
+                search_area = cv2.resize(crop, (rx2 - rx1, ry2 - ry1), interpolation=cv2.INTER_AREA)
             else:
                 search_area = crop
         else:
@@ -124,6 +126,7 @@ class ScreenDetector:
         """Detecta a tela atual recortando e redimensionando apenas as ROIs pequenas."""
         checks = [
             ("victory_banner", GameScreen.VICTORY),
+            ("victory_summary_header", GameScreen.VICTORY),
             ("knocked_out_panel", GameScreen.KNOCKED_OUT),
             ("dungeon_confirm_battle", GameScreen.DUNGEON_CONFIRM),
             ("world_map_header", GameScreen.WORLD_MAP),

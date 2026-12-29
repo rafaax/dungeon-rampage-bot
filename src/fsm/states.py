@@ -28,4 +28,5 @@ class SessionMetrics:
     consecutive_wins: int = 0
     total_wins: int = 0
     total_deaths: int = 0
+    farming_mode: bool = False
     run_started_at: Optional[float] = None
