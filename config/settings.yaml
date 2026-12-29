@@ -47,5 +47,10 @@ progression:
 combat:
   retreat_hp_threshold: 0.40
   potion_hp_threshold: 0.35
-  stuck_timeout_seconds: 0.6
-  stuck_diff_threshold: 3.0
+  attack_range_ratio: 0.11
+  melee_stop_ratio: 0.055
+  attack_cooldown_seconds: 0.24
+  enemy_min_confidence: 0.55
+  loot_min_confidence: 0.62
+  stuck_timeout_seconds: 0.55
+  min_camera_shift: 0.35
