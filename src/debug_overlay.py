@@ -8,6 +8,7 @@ Uso offline em uma imagem ou pasta de prints:
 """
 
 import argparse
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,10 @@ import numpy as np
 
 from src.capture.screen import ScreenCapture
 from src.config import load_config
-from src.vision.detector import ObjectDetector
+from src.fsm.micro import SWITCH_CLEAR_RADIUS
+from src.vision.detector import Detection, ObjectDetector
 from src.vision.hud import HudReader
-from src.vision.navigator import VisualNavigator
+from src.vision.navigator import NavGrid, NavPath, VisualNavigator
 from src.vision.screens import GameScreen, ScreenDetector
 
 DETECTION_COLORS: dict[str, tuple[int, int, int]] = {
@@ -33,6 +35,58 @@ def _draw_roi(frame: np.ndarray, roi: list[float], label: str, color: tuple[int,
     x1, y1, x2, y2 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
     cv2.putText(frame, label, (x1, max(15, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
+
+
+def _draw_grid(canvas: np.ndarray, grid: NavGrid) -> None:
+    """Escurece de leve em vermelho as células bloqueadas (paredes + margem)."""
+    h, w = canvas.shape[:2]
+    blocked = cv2.resize(grid.blocked.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+    tint = np.zeros_like(canvas)
+    tint[:] = (0, 0, 200)
+    blended = cv2.addWeighted(canvas, 0.82, tint, 0.18, 0)
+    cv2.copyTo(blended, blocked, canvas)
+
+
+def _draw_path(canvas: np.ndarray, grid: NavGrid, path: NavPath, color: tuple[int, int, int]) -> None:
+    h, w = canvas.shape[:2]
+
+    def to_px(cell: tuple[int, int]) -> tuple[int, int]:
+        return int((cell[0] + 0.5) * w / grid.cols), int((cell[1] + 0.5) * h / grid.rows)
+
+    points = np.array([to_px(c) for c in path.cells], dtype=np.int32)
+    cv2.polylines(canvas, [points], False, color, 3, cv2.LINE_AA)
+    cv2.circle(canvas, to_px(path.waypoint), 7, (255, 255, 255), -1)
+    cv2.circle(canvas, to_px(path.goal), 10, color, 3)
+
+
+def _pick_target(
+    detections: list[Detection],
+    switch: tuple[int, int, float] | None,
+    config: dict[str, Any],
+    frame_size: tuple[int, int],
+) -> tuple[str, tuple[int, int]] | None:
+    """Alvo que a Micro-FSM buscaria neste frame: inimigo, botão de chão ou loot, nessa ordem."""
+    w, h = frame_size
+    combat = config["combat"]
+
+    def distance(d: Detection) -> float:
+        return math.hypot(d.center[0] - w // 2, d.center[1] - h // 2)
+
+    enemies = [
+        d for d in detections
+        if d.label == "enemy" and d.confidence >= combat.get("enemy_min_confidence", 0.55) and (d.x2 - d.x1) < w * 0.35
+    ]
+    if enemies:
+        return "enemy", min(enemies, key=distance).center
+    if switch is not None:
+        return "switch", (switch[0], switch[1])
+    loots = [
+        d for d in detections
+        if d.label == "loot" and d.confidence >= combat.get("loot_min_confidence", 0.62) and distance(d) > w * 0.04
+    ]
+    if loots:
+        return "loot", min(loots, key=distance).center
+    return None
 
 
 def annotate_frame(
@@ -80,10 +134,16 @@ def annotate_frame(
             loots = sum(1 for d in detections if d.label == "loot")
             status_lines.append(f"YOLO: {enemies} enemy | {loots} loot")
 
+    switch = None
+    if screen == GameScreen.IN_DUNGEON:
+        switch = screen_detector.find_template(frame, "floor_switch", threshold=0.72)
+
     if screen == GameScreen.IN_DUNGEON and navigator is not None:
         mask = navigator.build_obstacle_mask(frame, detections)
         rays = navigator.scan(mask)
+        grid = navigator.build_grid(mask)
         h, w = canvas.shape[:2]
+        _draw_grid(canvas, grid)
         cx, cy = w // 2, h // 2
         max_len = int(w * 0.16)
         for ray in rays:
@@ -92,14 +152,30 @@ def annotate_frame(
             ey = int(cy + ray.dy * length)
             color = (0, 230, 80) if ray.clearance >= 0.5 else ((0, 210, 255) if ray.clearance >= 0.28 else (0, 40, 255))
             cv2.line(canvas, (cx, cy), (ex, ey), color, 2)
-        bx, by = navigator.best_open_direction(rays)
-        cv2.arrowedLine(canvas, (cx, cy), (int(cx + bx * 95), int(cy + by * 95)), (255, 255, 0), 3, tipLength=0.25)
 
-    if screen == GameScreen.IN_DUNGEON:
-        sw = screen_detector.find_template(frame, "floor_switch", threshold=0.72)
-        if sw is not None:
-            cv2.circle(canvas, (sw[0], sw[1]), 18, (255, 0, 255), 3)
-            cv2.putText(canvas, f"SWITCH {sw[2]:.2f}", (sw[0] - 40, max(15, sw[1] - 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
+        target = _pick_target(detections, switch, config, (w, h))
+        if target is None:
+            name, path = "explore", navigator.plan_explore(grid)
+        else:
+            name, (tx, ty) = target
+            clear = SWITCH_CLEAR_RADIUS if name == "switch" else 0
+            path = navigator.plan_to(grid, (tx / w, ty / h), clear_radius=clear)
+        if path is not None:
+            _draw_path(canvas, grid, path, (255, 255, 0))
+            bx, by = path.direction
+            status_lines.append(f"A*: {name} | {len(path.cells) - 1} celulas")
+        else:
+            # Mesma reserva da Micro-FSM: direção pelos raios
+            if target is None:
+                bx, by = navigator.best_open_direction(rays)
+            else:
+                bx, by = navigator.steer((tx - cx, ty - cy), rays)
+            status_lines.append(f"A*: {name} | SEM CAMINHO (raios)")
+        cv2.arrowedLine(canvas, (cx, cy), (int(cx + bx * 95), int(cy + by * 95)), (0, 140, 255), 3, tipLength=0.25)
+
+    if switch is not None:
+        cv2.circle(canvas, (switch[0], switch[1]), 18, (255, 0, 255), 3)
+        cv2.putText(canvas, f"SWITCH {switch[2]:.2f}", (switch[0] - 40, max(15, switch[1] - 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
 
     if screen == GameScreen.DUNGEON_CONFIRM:
         chk = screen_detector.find_template(
