@@ -206,17 +206,24 @@ class MicroFSM:
                 self._ignore_loot_until = now + 3.0
             return
 
-        # 6. Exploração guiada pelo LIDAR Visual com inércia de direção (evita zigue-zague/rodar no lugar)
+        # 6. Exploração pelo A* com inércia de direção (evita zigue-zague/rodar no lugar)
         self.state = MicroState.EXPLORE
         if self._explore_idx > 1 and now >= self._explore_reset_at:
             self._explore_idx = 0
         pref_dir = EXPLORE_DIRECTIONS[self._explore_idx]
-        sx, sy = self.navigator.best_open_direction(
-            rays,
-            preferred=pref_dir,
-            current_heading=self._current_heading,
-        )
-        self._current_heading = (sx, sy)
+        path = self.navigator.plan_explore(grid, preferred=pref_dir, current_heading=self._current_heading)
+        if path is not None:
+            sx, sy = path.direction
+            # A inércia segue o destino, não o passo atual, para não trocar de rumo no meio da curva
+            hx, hy, _ = self._vector_to(grid.start, path.goal)
+            self._current_heading = (hx, hy)
+        else:
+            sx, sy = self.navigator.best_open_direction(
+                rays,
+                preferred=pref_dir,
+                current_heading=self._current_heading,
+            )
+            self._current_heading = (sx, sy)
         moving = self.controller.set_movement(sx, sy)
         if self._check_stuck(frame, moving, (sx, sy)):
             self._explore_reset_at = now + 4.0

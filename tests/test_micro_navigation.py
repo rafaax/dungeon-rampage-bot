@@ -102,3 +102,10 @@ def test_desiste_de_alvo_isolado_e_explora(
     clock.now += 4.0
     fsm.step(frame, HUD)
     assert fsm.state == state  # volta a tentar depois da pausa
+
+
+def test_explora_ate_a_saida(clock: Clock) -> None:
+    fsm = make_fsm([])
+    fsm.step(make_frame([]), HUD)
+    assert fsm.state == MicroState.EXPLORE
+    assert fsm.controller._held_keys == {"w"}
