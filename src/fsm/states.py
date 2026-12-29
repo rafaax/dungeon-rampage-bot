@@ -15,6 +15,7 @@ class MacroState(Enum):
 
 class MicroState(Enum):
     EXPLORE = auto()
+    CHASE = auto()
     COMBAT = auto()
     RETREAT_AND_HEAL = auto()
     COLLECT_LOOT = auto()

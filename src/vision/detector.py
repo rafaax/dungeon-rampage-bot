@@ -19,23 +19,37 @@ class Detection:
 
 
 class ObjectDetector:
-    """Wrapper para modelo YOLO (inimigos, loot, obstáculos e portões)."""
+    """Wrapper otimizado para modelo YOLO (FP16 na GPU quando disponível)."""
 
-    def __init__(self, model_path: Optional[Path] = None, conf_threshold: float = 0.45) -> None:
+    def __init__(self, model_path: Optional[Path] = None, conf_threshold: float = 0.45, imgsz: int = 640) -> None:
         self.model_path = model_path
         self.conf_threshold = conf_threshold
+        self.imgsz = imgsz
         self._model = None
+        self._device: int | str = "cpu"
+        self._half = False
 
         if model_path and model_path.exists():
+            import torch
             from ultralytics import YOLO
 
             self._model = YOLO(str(model_path))
+            if torch.cuda.is_available():
+                self._device = 0
+                self._half = True
 
     def detect(self, frame: np.ndarray) -> list[Detection]:
         if self._model is None:
             return []
 
-        results = self._model.predict(frame, conf=self.conf_threshold, verbose=False)
+        results = self._model.predict(
+            frame,
+            conf=self.conf_threshold,
+            imgsz=self.imgsz,
+            device=self._device,
+            half=self._half,
+            verbose=False,
+        )
         detections: list[Detection] = []
         for result in results:
             names = result.names

@@ -1,3 +1,4 @@
+import math
 import time
 from typing import Optional
 import cv2
@@ -5,37 +6,48 @@ import numpy as np
 
 
 class StuckDetector:
-    """Detecta se o personagem travou em paredes/obstáculos comparando frames."""
+    """Detecta travamento em paredes medindo o deslocamento global da câmera via phaseCorrelate.
 
-    def __init__(self, timeout_seconds: float = 0.6, diff_threshold: float = 3.0) -> None:
+    Diferente de absdiff simples, ignora animações locais (dragão pet batendo asas,
+    tochas, projéteis e torcida) e dispara sempre que o cenário não desloca.
+    """
+
+    def __init__(self, timeout_seconds: float = 0.55, min_camera_shift: float = 0.35) -> None:
         self.timeout_seconds = timeout_seconds
-        self.diff_threshold = diff_threshold
-        self._prev_gray: Optional[np.ndarray] = None
+        self.min_camera_shift = min_camera_shift
+        self._prev_f32: Optional[np.ndarray] = None
         self._still_since: Optional[float] = None
+        self._hann: Optional[np.ndarray] = None
 
     def reset(self) -> None:
-        self._prev_gray = None
+        self._prev_f32 = None
         self._still_since = None
 
     def update(self, frame: np.ndarray, is_moving: bool) -> bool:
-        """Retorna True se o personagem está tentando andar mas o cenário não se move."""
+        """Retorna True se o personagem está tentando andar mas a câmera não se desloca."""
         if not is_moving:
             self.reset()
             return False
 
-        # Usa região central reduzida para comparar deslocamento do cenário
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        small = cv2.resize(gray, (160, 90))
+        h, w = frame.shape[:2]
+        # Recorta a área de jogo (ignora HUD superior e barra de chat inferior)
+        play_area = frame[int(0.12 * h):int(0.86 * h), int(0.05 * w):int(0.95 * w)]
+        gray = cv2.cvtColor(play_area, cv2.COLOR_BGR2GRAY)
+        small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
 
-        if self._prev_gray is None:
-            self._prev_gray = small
+        if self._hann is None:
+            self._hann = cv2.createHanningWindow((160, 90), cv2.CV_32F)
+
+        if self._prev_f32 is None:
+            self._prev_f32 = small
             return False
 
-        mean_diff = float(np.mean(cv2.absdiff(self._prev_gray, small)))
-        self._prev_gray = small
+        (shift_x, shift_y), _response = cv2.phaseCorrelate(self._prev_f32, small, self._hann)
+        self._prev_f32 = small
 
+        shift = math.hypot(shift_x, shift_y)
         now = time.monotonic()
-        if mean_diff < self.diff_threshold:
+        if shift < self.min_camera_shift:
             if self._still_since is None:
                 self._still_since = now
             return (now - self._still_since) >= self.timeout_seconds
