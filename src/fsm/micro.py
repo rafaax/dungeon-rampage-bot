@@ -28,6 +28,9 @@ EXPLORE_DIRECTIONS: list[tuple[float, float]] = [
 
 # Tempo sem caminho até o alvo antes de desistir dele. Tolera falhas de poucos frames na máscara.
 ISOLATED_TIMEOUT_SECONDS = 1.5
+# Tempo perseguindo área nova sem descobrir nenhum bloco antes de desistir do destino. Cruzar meia
+# tela até a fronteira leva cerca de 3s.
+EXPLORE_STALL_SECONDS = 5.0
 # Raio, em células da grade, dos contornos desenhados pelo próprio botão de chão
 SWITCH_CLEAR_RADIUS = 2
 
@@ -79,6 +82,9 @@ class MicroFSM:
         self._enemy_seen_frames: int = 0
         self._wall_slide_sign: float = 1.0
         self._explore_idx: int = 0
+        self._discovered: int = 0
+        self._progress_at: float = 0.0
+        self._explored_at: float = 0.0
         self._current_heading: tuple[float, float] = (0.0, -1.0)
         self._unstuck_phase_until: float = 0.0
         self._unstuck_back_until: float = 0.0
@@ -219,7 +225,9 @@ class MicroFSM:
         # 6. Exploração pelo A* com inércia de direção (mantém o rumo escolhido até encontrar parede/alvo)
         self.state = MicroState.EXPLORE
         pref_dir = EXPLORE_DIRECTIONS[self._explore_idx]
-        path = self.navigator.plan_explore(grid, preferred=pref_dir, current_heading=self._current_heading)
+        path = self.navigator.plan_explore(
+            grid, preferred=pref_dir, current_heading=self._current_heading, memory=self.odometry.memory
+        )
         if path is not None:
             sx, sy = path.direction
             # A inércia segue o destino, não o passo atual, para não trocar de rumo no meio da curva
@@ -233,7 +241,28 @@ class MicroFSM:
             )
             self._current_heading = (sx, sy)
         moving = self.controller.set_movement(sx, sy)
-        self._check_stuck(shift, moving, (sx, sy))
+        stuck = self._check_stuck(shift, moving, (sx, sy))
+        stalled = self._exploration_stalled(now)
+        if path is not None and (stuck or stalled):
+            memory = self.odometry.memory
+            count = memory.FAILURES_PER_VISIT if stalled else 1
+            memory.report_failure(*self.navigator.cell_offset(grid, *path.goal), count=count)
+
+    def _exploration_stalled(self, now: float) -> bool:
+        """Persegue área nova há EXPLORE_STALL_SECONDS sem descobrir nenhum bloco do mapa?"""
+        memory = self.odometry.memory
+        # Combate e loot interrompem a exploração sem que isso seja falta de progresso
+        interrupted = now - self._explored_at > 2.0
+        self._explored_at = now
+        if interrupted or memory.goal is None or memory.discovered != self._discovered:
+            self._discovered = memory.discovered
+            self._progress_at = now
+            return False
+        if now - self._progress_at < EXPLORE_STALL_SECONDS:
+            return False
+        self._progress_at = now
+        logger.info("Exploração sem progresso. Desistindo do destino atual.")
+        return True
 
     def _steer_to(
         self,

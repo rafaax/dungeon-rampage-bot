@@ -107,6 +107,26 @@ def test_mantem_o_destino_inexplorado_ate_visita_lo() -> None:
     assert memory.goal != goal  # já visitado: escolhe outro
 
 
+def test_desiste_do_destino_quando_a_exploracao_nao_progride(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(micro.time, "monotonic", lambda: now[0])
+    fsm = make_macro(FakeScreens()).micro
+    monkeypatch.setattr(fsm.stuck_detector, "update", lambda shift, moving: False)
+    frame = make_frame(HORIZONTAL)
+    fsm.step(frame, HUD)
+    first = fsm.odometry.memory.goal
+    assert first is not None
+    for _ in range(int(micro.EXPLORE_STALL_SECONDS / 0.05) - 5):
+        now[0] += 0.05
+        fsm.step(frame, HUD)
+    assert fsm.odometry.memory.goal == pytest.approx(first, abs=80)
+    for _ in range(10):
+        now[0] += 0.05
+        fsm.step(frame, HUD)
+    goal = fsm.odometry.memory.goal
+    assert goal is not None and np.hypot(goal[0] - first[0], goal[1] - first[1]) > 80
+
+
 def test_memoria_vazia_nao_altera_a_escolha() -> None:
     grid, nav = grid_for([]), VisualNavigator()
     plain = nav.plan_explore(grid)
