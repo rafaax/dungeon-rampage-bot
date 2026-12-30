@@ -73,8 +73,8 @@ class VisualNavigator:
     # máscara. BODY é a área maior onde corpo, arma e nome desenham contornos que não são parede.
     PLAYER_GAP = 10
     BODY_SIDE, BODY_ABOVE, BODY_BELOW = 20, 26, 16
-    # Ponto onde o personagem está pisando, que é livre por definição
-    FOOTING = 2
+    # Ponto onde o personagem está pisando, livre por definição. Maior que isto, apagaria a parede encostada
+    FOOTING = 1
     # Custos inteiros do A*: passo reto, extra da diagonal e penalidade por raspar na parede
     STRAIGHT_COST = 10
     DIAGONAL_EXTRA = 4
@@ -205,9 +205,9 @@ class VisualNavigator:
             layer[:top] = 1
             layer[bottom:] = 1
 
-        # A célula exata onde o personagem está em pé nunca é parede; vizinhos que não são parede
+        # A célula onde o personagem está em pé nunca é parede; vizinhos que não são parede
         # real também ficam livres para evitar que a margem de inflação/partículas prenda o start.
-        sx, sy = self.grid_w // 2, self.grid_h // 2
+        sx, sy = self._start_cell(fill)
         blocked[sy, sx] = 0
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             nx, ny = sx + dx, sy + dy
@@ -220,6 +220,19 @@ class VisualNavigator:
             openness=openness,
             start=(sx, sy),
         )
+
+    def _start_cell(self, fill: np.ndarray) -> Cell:
+        """Célula do personagem, sem ficar em cima de uma parede encostada nele.
+
+        O centro da tela é a quina entre quatro células. A padrão é a de baixo à direita, e uma parede
+        logo abaixo ou à direita do personagem cai dentro dela. Partir dali abriria um buraco na
+        parede, então o caminho começa em uma vizinha livre, que fica do lado certo.
+        """
+        x, y = self.grid_w // 2, self.grid_h // 2
+        if fill[y, x] < self.wall_fill_ratio:
+            return x, y
+        best = min(((x, y - 1), (x - 1, y), (x - 1, y - 1)), key=lambda cell: fill[cell[1], cell[0]])
+        return best if fill[best[1], best[0]] < self.wall_fill_ratio else (x, y)
 
     def plan_to(
         self,
