@@ -175,11 +175,20 @@ class VisualNavigator:
             layer[:top] = 1
             layer[bottom:] = 1
 
+        # A célula exata onde o personagem está em pé nunca é parede; vizinhos que não são parede
+        # real também ficam livres para evitar que a margem de inflação/partículas prenda o start.
+        sx, sy = self.grid_w // 2, self.grid_h // 2
+        blocked[sy, sx] = 0
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = sx + dx, sy + dy
+            if 0 <= nx < self.grid_w and top <= ny < bottom and not walls[ny, nx]:
+                blocked[ny, nx] = 0
+
         return NavGrid(
             walls=walls.astype(bool),
             blocked=blocked.astype(bool),
             openness=openness,
-            start=(self.grid_w // 2, self.grid_h // 2),
+            start=(sx, sy),
         )
 
     def plan_to(
@@ -210,9 +219,20 @@ class VisualNavigator:
             blocked[playable[-1] + 1 :] = True
 
         reachable = self._reachable_from(blocked, grid.start)
-        if not reachable[gy, gx]:
+        if reachable[gy, gx]:
+            return self._make_path(grid, blocked, (gx, gy))
+
+        # Corredores/portas estreitas podem ser estrangulados pela margem de inflação;
+        # tenta passar pelas paredes reais mantendo a penalidade NEAR_WALL_COST no A*.
+        raw_blocked = grid.walls.copy()
+        if clear_radius > 0:
+            raw_blocked[self._window(gx, gy, clear_radius)] = False
+            raw_blocked[: playable[0]] = True
+            raw_blocked[playable[-1] + 1 :] = True
+        raw_blocked[grid.start[1], grid.start[0]] = False
+        if not self._reachable_from(raw_blocked, grid.start)[gy, gx]:
             return None
-        return self._make_path(grid, blocked, (gx, gy))
+        return self._make_path(grid, raw_blocked, (gx, gy))
 
     def plan_explore(
         self,
@@ -228,14 +248,25 @@ class VisualNavigator:
         e por isso sempre parece livre. Com memory, áreas ainda não visitadas têm prioridade, e o
         destino inexplorado escolhido fica guardado nela até ser visitado.
         """
-        reachable = self._reachable_from(grid.blocked, grid.start)
+        active_blocked = grid.blocked
+        reachable = self._reachable_from(active_blocked, grid.start)
         ys, xs = np.nonzero(reachable)
         vx = (xs - grid.start[0]).astype(np.float32)
         vy = (ys - grid.start[1]).astype(np.float32)
         dist = np.hypot(vx, vy)
         far = dist >= min_distance
         if not far.any():
-            return None
+            # Se a margem de inflação prendeu o personagem num corredor estreito, tenta paredes reais
+            active_blocked = grid.walls.copy()
+            active_blocked[grid.start[1], grid.start[0]] = False
+            reachable = self._reachable_from(active_blocked, grid.start)
+            ys, xs = np.nonzero(reachable)
+            vx = (xs - grid.start[0]).astype(np.float32)
+            vy = (ys - grid.start[1]).astype(np.float32)
+            dist = np.hypot(vx, vy)
+            far = dist >= min_distance
+            if not far.any():
+                return None
         xs, ys, vx, vy, dist = xs[far], ys[far], vx[far], vy[far], dist[far]
         ux, uy = vx / dist, vy / dist
 
@@ -271,7 +302,7 @@ class VisualNavigator:
         if memory is not None:
             goal = (memory.world_x + float(offset_x[best]), memory.world_y + float(offset_y[best]))
             memory.goal = goal if visits[best] == 0 else None
-        return self._make_path(grid, grid.blocked, (int(xs[best]), int(ys[best])))
+        return self._make_path(grid, active_blocked, (int(xs[best]), int(ys[best])))
 
     @staticmethod
     def cell_offset(grid: NavGrid, x: np.ndarray | int, y: np.ndarray | int) -> tuple:
