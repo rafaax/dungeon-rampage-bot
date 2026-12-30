@@ -3,6 +3,7 @@ import time
 import numpy as np
 import pytest
 
+from src.vision.odometry import CameraShift, VisualOdometry
 from src.vision.wall_memory import WallMemory
 
 SHAPE = (180, 320)  # 1 pixel da máscara = 4 pixels do espaço global
@@ -70,6 +71,36 @@ def test_area_pisada_fica_livre(memory: WallMemory) -> None:
     walls = memory.walls()
     assert not walls[:, 100:110].any()
     assert walls[120, :100].all() and walls[120, 110:].all()
+
+
+@pytest.mark.parametrize(
+    ("shift", "kept"),
+    [
+        (CameraShift(0.0, 0.0, 0.99), True),
+        (CameraShift(2.0, 0.0, 0.9), True),
+        (CameraShift(2.0, 0.0, 0.1), False),  # correlação fraca
+        (CameraShift(40.0, 0.0, 0.9), False),  # salto absurdo
+    ],
+)
+def test_odometria_descarta_paredes_quando_perde_a_posicao(
+    monkeypatch: pytest.MonkeyPatch, shift: CameraShift, kept: bool
+) -> None:
+    odometry = VisualOdometry()
+    for _ in range(3):
+        odometry.walls.observe(wall_at(120), VISIBLE)
+    monkeypatch.setattr(odometry.tracker, "update", lambda frame: shift)
+    odometry.update(np.zeros((720, 1280, 3), dtype=np.uint8))
+    odometry.walls.observe(EMPTY, HIDDEN)
+    assert odometry.walls.walls().any() == kept
+
+
+def test_nova_fase_esquece_as_paredes() -> None:
+    odometry = VisualOdometry()
+    for _ in range(3):
+        odometry.walls.observe(wall_at(120), VISIBLE)
+    odometry.reset()
+    odometry.walls.observe(EMPTY, HIDDEN)
+    assert not odometry.walls.walls().any()
 
 
 def test_custo_por_frame_abaixo_de_1ms(memory: WallMemory) -> None:
