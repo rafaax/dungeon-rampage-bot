@@ -283,3 +283,30 @@ def test_deteccao_colada_no_personagem_abre_a_parede_lembrada(nav: VisualNavigat
     loot = Detection("loot", 0.9, 610, 370, 670, 410)
     assert nav.build_obstacle_mask(frame, wall_memory=odometry.walls)[96:100, 154:166].any()
     assert not nav.build_obstacle_mask(frame, [loot], wall_memory=odometry.walls)[96:100, 154:166].any()
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("distance", [8, 12, 16, 20, 24])
+def test_caminho_nao_sai_da_celula_do_personagem_pela_parede(
+    nav: VisualNavigator, floor: np.ndarray, side: str, distance: int
+) -> None:
+    # Bloco maciço com o único contorno na célula do personagem ou na vizinha
+    frame, odometry = walk_to_wall(nav, floor, side, distance, SOLID)
+    grid = nav.build_grid(nav.build_obstacle_mask(frame, wall_memory=odometry.walls))
+    assert nav.plan_to(grid, normalized(*SIDES[side][1])) is None
+    # O outro lado continua livre: o personagem não ficou preso
+    (dx, dy), _ = SIDES[side]
+    away = nav.plan_to(grid, normalized(640 - 400 * dx, 360 - 220 * dy))
+    assert away is not None
+    assert_walkable(grid, away)
+
+
+def test_celula_inicial_e_a_padrao_quando_ela_esta_livre_ou_sem_opcao(nav: VisualNavigator) -> None:
+    mask = np.zeros((180, 320), dtype=np.uint8)
+    assert nav.build_grid(mask).start == (32, 18)
+    mask[90:95] = 255  # parede logo abaixo: começa na célula de cima
+    assert nav.build_grid(mask).start == (32, 17)
+    mask[80:100, 150:170] = 255  # cercado de parede
+    grid = nav.build_grid(mask)
+    assert grid.start == (32, 18)
+    assert not grid.blocked[18, 32]
