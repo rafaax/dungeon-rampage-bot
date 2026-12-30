@@ -61,6 +61,12 @@ class MicroFSM:
             min_camera_shift=combat_cfg.get("min_camera_shift", 0.35),
         )
 
+        self.reset_run()
+
+    def reset_run(self) -> None:
+        """Descarta o que vale só para a fase atual: mapa visitado, rumo e pausas de alvos."""
+        self.odometry.reset()
+        self.stuck_detector.reset()
         self.state = MicroState.EXPLORE
         self._next_attack_at: float = 0.0
         self._next_potion_at: float = 0.0
