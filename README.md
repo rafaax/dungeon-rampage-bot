@@ -13,6 +13,8 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `detector.py`: detecção de inimigos, loot e obstáculos via YOLO.
   - `navigator.py`: grade 2D de obstáculos e caminho A* local até o alvo ou a saída, com 8 raios como reserva.
   - `odometry.py`: posição do personagem no mapa pelo deslocamento da câmera e memória das áreas visitadas na fase.
+  - `passages.py`: reconhecimento de pontes de madeira e arcos, que a máscara de obstáculos confundiria com parede.
+  - `spikes.py`: armadilhas de espinhos, atravessadas só com os espinhos recolhidos.
   - `wall_memory.py`: memória das paredes escondidas pelo corpo do personagem, acompanhadas pelo deslocamento da câmera.
   - `overlay.py`: desenho das anotações de diagnóstico, usado pelo overlay e pelo gravador de travamentos.
   - `stuck.py`: detecção de travamento em paredes/obstáculos quando a câmera não se desloca.
