@@ -24,8 +24,14 @@ class FakeScreens:
     def __init__(self, switch: tuple[int, int, float] | None = None) -> None:
         self.switch = switch
 
+    def find_all(self, *args: object, **kwargs: object) -> list:
+        return []
+
+    def score_near(self, *args: object, **kwargs: object) -> float:
+        return -1.0
+
     def find_template(self, frame: np.ndarray, name: str, threshold: float) -> tuple[int, int, float] | None:
-        return self.switch
+        return self.switch if name == "floor_switch" else None
 
 
 class Clock:

@@ -12,7 +12,9 @@ from src.vision.detector import Detection, ObjectDetector
 from src.vision.hud import HudState
 from src.vision.navigator import NavGrid, NavPath, RayResult, VisualNavigator
 from src.vision.odometry import VIEW_W, CameraShift, VisualOdometry
+from src.vision.passages import PassageTracker
 from src.vision.screens import ScreenDetector
+from src.vision.spikes import SpikeTracker
 from src.vision.stuck import StuckDetector
 
 logger = logging.getLogger(__name__)
@@ -33,6 +35,8 @@ ISOLATED_TIMEOUT_SECONDS = 0.6
 # Tempo perseguindo área nova sem descobrir nenhum bloco antes de desistir do destino. Cruzar meia
 # tela até a fronteira leva cerca de 3s.
 EXPLORE_STALL_SECONDS = 5.0
+# Espera máxima pelos espinhos de uma placa antes de desistir do que está do outro lado
+SPIKE_WAIT_SECONDS = 12.0
 # Raio, em células da grade, dos contornos desenhados pelo próprio botão de chão
 SWITCH_CLEAR_RADIUS = 2
 
@@ -86,6 +90,8 @@ class MicroFSM:
         self.screen_detector = screen_detector
         self.navigator = VisualNavigator()
         self.odometry = VisualOdometry()
+        self.passages = PassageTracker(screen_detector)
+        self.spikes = SpikeTracker(screen_detector)
         self.stuck_detector = StuckDetector(
             timeout_seconds=combat_cfg["stuck_timeout_seconds"],
             min_camera_shift=combat_cfg.get("min_camera_shift", 0.35),
@@ -97,6 +103,8 @@ class MicroFSM:
     def reset_run(self) -> None:
         """Descarta o que vale só para a fase atual: mapa visitado, rumo e pausas de alvos."""
         self.odometry.reset()
+        self.passages.reset()
+        self.spikes.reset()
         self.stuck_detector.reset()
         self.stuck_recorder.reset()
         self.state = MicroState.EXPLORE
@@ -111,6 +119,8 @@ class MicroFSM:
         self._isolated_since: float | None = None
         self._isolated_last_at: float = 0.0
         self._combat_stuck_since: float | None = None
+        self._spike_wait_since: float | None = None
+        self._spike_wait_last_at: float = 0.0
         self._enemy_seen_frames: int = 0
         self._wall_slide_sign: float = 1.0
         self._explore_idx: int = 0
@@ -143,10 +153,16 @@ class MicroFSM:
         else:
             self._enemy_seen_frames = 0
 
-        mask = self.navigator.build_obstacle_mask(frame, detections, wall_memory=self.odometry.walls)
+        now = time.monotonic()
+        memory = self.odometry.memory
+        self.spikes.update(frame, memory, now)
+        passages = self.passages.update(frame, memory) + self.spikes.boxes(frame, memory, spikes=True)
+        mask = self.navigator.build_obstacle_mask(
+            frame, detections, wall_memory=self.odometry.walls, passages=passages
+        )
         rays = self.navigator.scan(mask)
         grid = self.navigator.build_grid(mask)
-        now = time.monotonic()
+        self.navigator.mark_hazards(grid, self.spikes.boxes(frame, memory), (w, frame.shape[0]))
 
         self._path = None
         self._act(frame, hud, shift, enemies, loots, rays, grid, now)
@@ -185,7 +201,7 @@ class MicroFSM:
         if now < self._unstuck_phase_until:
             self.state = MicroState.UNSTUCK
             direction = self._unstuck_back_dir if now < self._unstuck_back_until else self._unstuck_alt_dir
-            self.controller.set_movement(*direction)
+            self._walk(direction, now)
             return
 
         # 2. Prioridade máxima: sobrevivência
@@ -197,7 +213,10 @@ class MicroFSM:
             if hud.rampage_ready:
                 self.controller.press("rampage")
             dx, dy = self._away_from_enemies(player_center, enemies)
-            sx, sy = self.navigator.steer((dx, dy), rays)
+            # Fugindo não dá para esperar: descarta as direções que levam a espinhos, se sobrar alguma
+            memory = self.odometry.memory
+            safe_rays = [r for r in rays if self.spikes.blocks((r.dx, r.dy), memory, now) is None]
+            sx, sy = self.navigator.steer((dx, dy), safe_rays or rays)
             moving = self.controller.set_movement(sx, sy)
             self._check_stuck(shift, moving, (sx, sy))
             return
@@ -225,7 +244,8 @@ class MicroFSM:
                             chosen = cand
                             break
                     (sx, sy), gave_up = self._steer_to(chosen.center, (w, h), grid, rays, now)
-                    moving = self.controller.set_movement(sx, sy)
+                    moving = self._walk((sx, sy), now)
+                    gave_up = gave_up or self._spike_wait_expired(now)
                     if gave_up or self._check_stuck(shift, moving, (sx, sy), perpendicular=True):
                         self._ignore_far_enemies_until = now + (8.0 if gave_up else 4.0)
                     return
@@ -236,7 +256,8 @@ class MicroFSM:
                     self.controller.press("rampage")
 
                 # Continua se aproximando suavemente até distância corpo a corpo para manter direção voltada ao alvo
-                moving = self.controller.set_movement(dx, dy) if dist > melee_stop_px else self.controller.set_movement(0.0, 0.0)
+                moving = self._walk((dx, dy) if dist > melee_stop_px else (0.0, 0.0), now)
+                self.state = MicroState.COMBAT  # continua lutando mesmo parado antes dos espinhos
 
                 # Detecta se está preso tentando bater através de um muro (câmera parada + alvo fora do melee_stop)
                 if self.stuck_detector.update(shift, moving):
@@ -269,8 +290,8 @@ class MicroFSM:
                 (sx, sy), gave_up = self._steer_to(
                     (switch[0], switch[1]), (w, h), grid, rays, now, clear_radius=SWITCH_CLEAR_RADIUS
                 )
-                moving = self.controller.set_movement(sx, sy)
-                if gave_up:
+                moving = self._walk((sx, sy), now)
+                if gave_up or self._spike_wait_expired(now):
                     self._ignore_switch_until = now + 3.0
                 else:
                     self._check_stuck(shift, moving, (sx, sy), perpendicular=True)
@@ -288,8 +309,8 @@ class MicroFSM:
                 nearest_loot = self._nearest(player_center, loots)
                 self._track_loot(nearest_loot, (w, h), now, resumed=previous_state != MicroState.COLLECT_LOOT)
                 (sx, sy), gave_up = self._steer_to(nearest_loot.center, (w, h), grid, rays, now)
-                moving = self.controller.set_movement(sx, sy)
-                if gave_up or self._check_stuck(shift, moving, (sx, sy)):
+                moving = self._walk((sx, sy), now)
+                if gave_up or self._spike_wait_expired(now) or self._check_stuck(shift, moving, (sx, sy)):
                     # Evita insistir em loot atrás de parede ou falso positivo fora da arena
                     self._ignore_loot_until = now + 3.0
                 return
@@ -313,13 +334,45 @@ class MicroFSM:
                 current_heading=self._current_heading,
             )
             self._current_heading = (sx, sy)
-        moving = self.controller.set_movement(sx, sy)
+        moving = self._walk((sx, sy), now)
+        if self.state == MicroState.WAIT_SPIKES:
+            self._progress_at = now  # esperar não é falta de progresso
         stuck = self._check_stuck(shift, moving, (sx, sy))
-        stalled = self._exploration_stalled(now)
+        stalled = self._spike_wait_expired(now) or self._exploration_stalled(now)
         if path is not None and (stuck or stalled):
             memory = self.odometry.memory
             count = memory.FAILURES_PER_VISIT if stalled else 1
             memory.report_failure(*self.navigator.cell_offset(grid, *path.goal), count=count)
+
+    def _walk(self, direction: tuple[float, float], now: float) -> bool:
+        """Anda na direção dada, mas para e espera antes de uma placa com os espinhos para cima."""
+        memory = self.odometry.memory
+        distance = self.spikes.blocks(direction, memory, now)
+        if distance is None:
+            return self.controller.set_movement(*direction)
+
+        if self._spike_wait_since is None or now - self._spike_wait_last_at > 1.0:
+            self._spike_wait_since = now
+            logger.info("Espinhos à frente. Esperando recolherem.")
+        self._spike_wait_last_at = now
+        self.state = MicroState.WAIT_SPIKES
+        back = (-direction[0], -direction[1])
+        # Perto demais, o próprio corpo encobre a placa e o estado dela nunca seria lido
+        if self.spikes.too_close(distance, direction) and self.spikes.blocks(back, memory, now) is None:
+            self.controller.set_movement(*back)
+        else:
+            self.controller.set_movement(0.0, 0.0)
+        return False
+
+    def _spike_wait_expired(self, now: float) -> bool:
+        """Esperou SPIKE_WAIT_SECONDS sem os espinhos recolherem?"""
+        if self.state != MicroState.WAIT_SPIKES or self._spike_wait_since is None:
+            return False
+        if now - self._spike_wait_since < SPIKE_WAIT_SECONDS:
+            return False
+        self._spike_wait_since = None
+        logger.info("Espinhos não recolheram. Desistindo deste caminho.")
+        return True
 
     def _collectable_loots(self, loots: list[Detection], frame_size: tuple[int, int], now: float) -> list[Detection]:
         """Loots que ainda vale buscar. Passa a ignorar, até o fim da fase, os que não sumiram."""

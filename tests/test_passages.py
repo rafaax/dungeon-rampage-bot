@@ -4,13 +4,19 @@ import cv2
 import numpy as np
 import pytest
 
+from src.config import load_config
+from src.fsm.micro import MicroFSM
+from src.input.controller import InputController
+from src.vision.detector import Detection
+from src.vision.hud import HudState
 from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory
 from src.vision.passages import STONE_ARCH, WOOD_BRIDGE, PassageTracker
 from src.vision.screens import ScreenDetector
-from tests.scenes import camera_view, make_floor, make_world
+from tests.scenes import camera_view, draw_player, make_floor, make_world
 
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "assets" / "templates"
+HUD = HudState(hp_ratio=1.0, mana_ratio=1.0, rampage_ratio=0.0, rampage_ready=False)
 # Ponte sobre um rio à esquerda do personagem, em coordenadas do mapa a partir do início
 BRIDGE = (-300, 40)
 
@@ -23,6 +29,11 @@ class FakeFinder:
     def find_template(self, frame: np.ndarray, name: str, threshold: float | None = None):
         self.calls += name == WOOD_BRIDGE.template
         return self.found if name == WOOD_BRIDGE.template else None
+
+
+class NoDetections:
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        return []
 
 
 @pytest.fixture(scope="module")
@@ -88,6 +99,27 @@ def test_reconhece_a_ponte_do_jogo(screens: ScreenDetector, world: np.ndarray, h
     scale = height / 720
     assert (boxes[0][0] + boxes[0][2]) / 2 / scale == pytest.approx(640 + BRIDGE[0], abs=6)
     assert PassageTracker(screens).update(camera_view(world, 600, 0), ExplorationMemory()) == []
+
+
+@pytest.mark.parametrize("recognized", [True, False])
+def test_atravessa_a_ponte_para_explorar(
+    screens: ScreenDetector, world: np.ndarray, monkeypatch: pytest.MonkeyPatch, recognized: bool
+) -> None:
+    if not recognized:
+        monkeypatch.setattr(PassageTracker, "KINDS", ())
+    config = load_config()
+    controller = InputController(config["controls"], dry_run=True)
+    fsm = MicroFSM(config, NoDetections(), controller, screens)  # type: ignore[arg-type]
+    x = y = 0.0
+    for _ in range(150):
+        frame = camera_view(world, round(x), round(y))
+        draw_player(frame)
+        fsm.step(frame, HUD)
+        dx, dy = controller.direction
+        x, y = min(x + 12 * dx, 230), float(np.clip(y + 12 * dy, -170, 170))
+        if x < BRIDGE[0] - 120:
+            break
+    assert (x < BRIDGE[0] - 120) == recognized
 
 
 def test_arco_leva_para_tras_do_muro(screens: ScreenDetector) -> None:

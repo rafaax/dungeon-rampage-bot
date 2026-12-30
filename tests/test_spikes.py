@@ -4,15 +4,29 @@ import cv2
 import numpy as np
 import pytest
 
+from src.config import load_config
+from src.fsm import micro
+from src.fsm.micro import MicroFSM
+from src.fsm.states import MicroState
+from src.input.controller import InputController
+from src.vision import stuck
+from src.vision.detector import Detection
+from src.vision.hud import HudState
 from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory
 from src.vision.screens import ScreenDetector
 from src.vision.spikes import SpikeTracker, SpikeTrap
-from tests.scenes import camera_view, make_floor, make_frame, make_world
+from tests.scenes import camera_view, draw_player, make_floor, make_frame, make_world
 
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "assets" / "templates"
+HUD = HudState(hp_ratio=1.0, mana_ratio=1.0, rampage_ratio=0.0, rampage_ready=False)
 UP, DOWN = (cv2.imread(str(TEMPLATES_DIR / f"spike_trap_{state}.png")) for state in ("up", "down"))
 FRAME = make_frame([])
+
+
+class NoDetections:
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        return []
 
 
 @pytest.fixture(scope="module")
@@ -86,3 +100,85 @@ def test_caminho_prefere_desviar_das_placas() -> None:
     nav.mark_hazards(grid, [(800, 0, 850, 720)], (1280, 720))
     crossing = nav.plan_to(grid, (1000 / 1280, 370 / 720))
     assert crossing is not None  # sem outro caminho, cruza
+
+
+def run_corridor(
+    screens: ScreenDetector,
+    floor: np.ndarray,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    up_seconds: float,
+    down_seconds: float = 2.0,
+    frames: int = 300,
+) -> tuple[bool, bool, set[MicroState]]:
+    """Corredor sem saída, a não ser por uma fileira de placas. Devolve (atravessou, se feriu, estados)."""
+    clock = [100.0]
+    for module in (micro, stuck):
+        monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    config = load_config()
+    config["stuck_recorder"] = {"enabled": False}
+    controller = InputController(config["controls"], dry_run=True)
+    fsm = MicroFSM(config, NoDetections(), controller, screens)  # type: ignore[arg-type]
+
+    solid, scene = make_world(), floor.copy()
+    middle = scene.shape[0] // 2
+    if side == "acima":
+        walls = np.s_[:, : middle - 125], np.s_[:, middle + 125 :], np.s_[middle + 150 :]
+        traps = [(x, -220) for x in range(-100, 101, 50)]
+        limits = (-95, 95), (-900, 110)
+    else:
+        walls = np.s_[: middle - 100], np.s_[middle + 140 :], np.s_[:, middle + 150 :]
+        traps = [(-220, y) for y in range(-60, 121, 40)]
+        limits = (-900, 110), (-90, 95)
+    for wall in walls:
+        scene[wall] = solid[wall]
+
+    x = y = 0.0
+    hurt = False
+    states = set()
+    for _ in range(frames):
+        down = (clock[0] - 100.0) % (up_seconds + down_seconds) >= up_seconds
+        frame = camera_view(scene, round(x), round(y))
+        for trap_x, trap_y in traps:
+            draw_trap(frame, 640 + trap_x - round(x), 360 + trap_y - round(y), down)
+        draw_player(frame)
+        fsm.step(frame, HUD)
+        states.add(fsm.state)
+        dx, dy = controller.direction
+        x = float(np.clip(x + 12 * dx, *limits[0]))
+        y = float(np.clip(y + 12 * dy, *limits[1]))
+        feet = y + SpikeTracker.FEET_Y
+        hurt |= not down and any(
+            abs(x - tx) <= SpikeTracker.HALF_W and abs(feet - ty) <= SpikeTracker.HALF_H for tx, ty in traps
+        )
+        clock[0] += 0.05
+        if min(x, y) < -340:
+            return True, hurt, states
+    return False, hurt, states
+
+
+@pytest.mark.parametrize("side", ["acima", "esquerda"])
+@pytest.mark.parametrize(("up_seconds", "down_seconds"), [(3.0, 2.0), (1.0, 1.5)])
+def test_atravessa_so_com_espinhos_recolhidos(
+    screens: ScreenDetector,
+    floor: np.ndarray,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    up_seconds: float,
+    down_seconds: float,
+) -> None:
+    crossed, hurt, states = run_corridor(screens, floor, monkeypatch, side, up_seconds, down_seconds)
+    assert crossed
+    assert not hurt
+    assert MicroState.WAIT_SPIKES in states
+
+
+@pytest.mark.parametrize("side", ["acima", "esquerda"])
+def test_nao_pisa_se_os_espinhos_nunca_recolhem(
+    screens: ScreenDetector, floor: np.ndarray, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    crossed, hurt, states = run_corridor(screens, floor, monkeypatch, side, up_seconds=1000.0, frames=350)
+    assert not crossed
+    assert not hurt
+    assert MicroState.WAIT_SPIKES in states
+    assert MicroState.EXPLORE in states

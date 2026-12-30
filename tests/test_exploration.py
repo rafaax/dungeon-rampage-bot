@@ -39,6 +39,12 @@ class FakeScreens:
     def detect_screen(self, frame: np.ndarray) -> GameScreen:
         return self.screen
 
+    def find_all(self, *args: object, **kwargs: object) -> list:
+        return []
+
+    def score_near(self, *args: object, **kwargs: object) -> float:
+        return -1.0
+
     def find_template(self, frame: np.ndarray, name: str, *args: object, **kwargs: object) -> tuple | None:
         return self.templates.get(name)
 

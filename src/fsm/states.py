@@ -21,6 +21,7 @@ class MicroState(Enum):
     STEP_ON_SWITCH = auto()
     COLLECT_LOOT = auto()
     UNSTUCK = auto()
+    WAIT_SPIKES = auto()  # parado antes de uma placa, até os espinhos recolherem
 
 
 @dataclass
