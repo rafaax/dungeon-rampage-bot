@@ -326,3 +326,17 @@ def test_nome_do_personagem_nao_fecha_corredor_estreito(nav: VisualNavigator, fl
         assert path is not None
         assert path.goal[1] == 4
         assert path.direction == pytest.approx((0.0, -1.0))
+
+
+def test_chao_a_vista_desmente_a_parede_lembrada(nav: VisualNavigator, floor: np.ndarray) -> None:
+    # O dragão passou ao lado do personagem e a memória guardou os contornos dele
+    odometry = VisualOdometry()
+    ghost = np.zeros((180, 320), dtype=np.uint8)
+    ghost[95:103, 142:148] = 255
+    for _ in range(5):
+        odometry.walls.observe(ghost, np.zeros(ghost.shape, dtype=bool))
+    frame = camera_view(floor, 0, 0)
+    draw_player(frame)
+    for _ in range(6):
+        mask = nav.build_obstacle_mask(frame, wall_memory=odometry.walls)
+    assert not mask[95:103, 142:148].any()

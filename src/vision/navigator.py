@@ -168,7 +168,10 @@ class VisualNavigator:
         else:
             body = self._around_player(self.BODY_SIDE, self.BODY_ABOVE, self.BODY_BELOW)
             hidden = targets | (pet_green > 0)
-            hidden[body] = True
+            # Só está escondido o que fica perto de um contorno do corpo ou na coluna dele. Chão à vista
+            # desmente a memória, que pode ter guardado o dragão ou um inimigo que passou por ali.
+            hidden[body] |= cv2.dilate(mask, np.ones((5, 5), dtype=np.uint8))[body] > 0
+            hidden[self._around_player(self.PLAYER_GAP, self.BODY_ABOVE, self.PLAYER_GAP)] = True
             wall_memory.observe(mask, hidden)
             wall_memory.clear(self._around_player(self.FOOTING, self.FOOTING, self.FOOTING))
             mask[body] = np.where(wall_memory.walls()[body], 255, 0)
