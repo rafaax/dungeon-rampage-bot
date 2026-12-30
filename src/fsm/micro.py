@@ -77,6 +77,7 @@ class MicroFSM:
         self.melee_stop_ratio: float = combat_cfg.get("melee_stop_ratio", 0.055)
         self.attack_cooldown: float = combat_cfg.get("attack_cooldown_seconds", 0.24)
         self.enemy_min_confidence: float = combat_cfg.get("enemy_min_confidence", 0.55)
+        self.collect_loot: bool = combat_cfg.get("collect_loot", True)
         self.loot_min_confidence: float = combat_cfg.get("loot_min_confidence", 0.62)
 
         self.detector = detector
@@ -243,22 +244,23 @@ class MicroFSM:
                     self._check_stuck(shift, moving, (sx, sy), perpendicular=True)
                 return
 
-        # 5. Coletar loot próximo quando não há inimigos na tela (contornando muros pelo A*)
-        if previous_state in (MicroState.CHASE, MicroState.COMBAT, MicroState.RETREAT_AND_HEAL):
-            # O combate pode ter desviado o personagem antes de ele pisar no loot
-            for track in self._loot_tracks:
-                track.contact_at = None
-        loots = self._collectable_loots(loots, (w, h), now)
-        if loots and now >= self._ignore_loot_until:
-            self.state = MicroState.COLLECT_LOOT
-            nearest_loot = self._nearest(player_center, loots)
-            self._track_loot(nearest_loot, (w, h), now, resumed=previous_state != MicroState.COLLECT_LOOT)
-            (sx, sy), gave_up = self._steer_to(nearest_loot.center, (w, h), grid, rays, now)
-            moving = self.controller.set_movement(sx, sy)
-            if gave_up or self._check_stuck(shift, moving, (sx, sy)):
-                # Evita insistir em loot atrás de parede ou falso positivo fora da arena
-                self._ignore_loot_until = now + 3.0
-            return
+        # 5. Coletar loot próximo (opcional; desligado por padrão em settings.yaml para priorizar XP/avanço)
+        if self.collect_loot:
+            if previous_state in (MicroState.CHASE, MicroState.COMBAT, MicroState.RETREAT_AND_HEAL):
+                # O combate pode ter desviado o personagem antes de ele pisar no loot
+                for track in self._loot_tracks:
+                    track.contact_at = None
+            loots = self._collectable_loots(loots, (w, h), now)
+            if loots and now >= self._ignore_loot_until:
+                self.state = MicroState.COLLECT_LOOT
+                nearest_loot = self._nearest(player_center, loots)
+                self._track_loot(nearest_loot, (w, h), now, resumed=previous_state != MicroState.COLLECT_LOOT)
+                (sx, sy), gave_up = self._steer_to(nearest_loot.center, (w, h), grid, rays, now)
+                moving = self.controller.set_movement(sx, sy)
+                if gave_up or self._check_stuck(shift, moving, (sx, sy)):
+                    # Evita insistir em loot atrás de parede ou falso positivo fora da arena
+                    self._ignore_loot_until = now + 3.0
+                return
 
         # 6. Exploração pelo A* com inércia de direção (mantém o rumo escolhido até encontrar parede/alvo)
         self.state = MicroState.EXPLORE
