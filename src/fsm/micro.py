@@ -9,6 +9,7 @@ from src.input.controller import InputController
 from src.vision.detector import Detection, ObjectDetector
 from src.vision.hud import HudState
 from src.vision.navigator import NavGrid, RayResult, VisualNavigator
+from src.vision.odometry import CameraShift, VisualOdometry
 from src.vision.screens import ScreenDetector
 from src.vision.stuck import StuckDetector
 
@@ -54,6 +55,7 @@ class MicroFSM:
         self.controller = controller
         self.screen_detector = screen_detector
         self.navigator = VisualNavigator()
+        self.odometry = VisualOdometry()
         self.stuck_detector = StuckDetector(
             timeout_seconds=combat_cfg["stuck_timeout_seconds"],
             min_camera_shift=combat_cfg.get("min_camera_shift", 0.35),
@@ -69,7 +71,6 @@ class MicroFSM:
         self._isolated_last_at: float = 0.0
         self._combat_stuck_since: float | None = None
         self._enemy_seen_frames: int = 0
-        self._explore_reset_at: float = 0.0
         self._wall_slide_sign: float = 1.0
         self._explore_idx: int = 0
         self._current_heading: tuple[float, float] = (0.0, -1.0)
@@ -84,6 +85,9 @@ class MicroFSM:
         attack_range_px = w * self.attack_range_ratio
         melee_stop_px = w * self.melee_stop_ratio
         self_ignore_px = w * 0.04
+
+        # Roda em todos os estados: andar em combate também muda a posição no mapa
+        shift = self.odometry.update(frame)
 
         detections = self.detector.detect(frame)
         enemies = [
@@ -128,7 +132,7 @@ class MicroFSM:
             dx, dy = self._away_from_enemies(player_center, enemies)
             sx, sy = self.navigator.steer((dx, dy), rays)
             moving = self.controller.set_movement(sx, sy)
-            self._check_stuck(frame, moving, (sx, sy))
+            self._check_stuck(shift, moving, (sx, sy))
             return
 
         # 3. Inimigos visíveis: primeiro PERSEGUE (sem bater no ar), só ATACA dentro do alcance
@@ -145,7 +149,7 @@ class MicroFSM:
                     self._combat_stuck_since = None
                     (sx, sy), gave_up = self._steer_to(nearest.center, (w, h), grid, rays, now)
                     moving = self.controller.set_movement(sx, sy)
-                    if gave_up or self._check_stuck(frame, moving, (sx, sy), perpendicular=True):
+                    if gave_up or self._check_stuck(shift, moving, (sx, sy), perpendicular=True):
                         self._ignore_far_enemies_until = now + (8.0 if gave_up else 4.0)
                     return
             else:
@@ -158,7 +162,7 @@ class MicroFSM:
                 moving = self.controller.set_movement(dx, dy) if dist > melee_stop_px else self.controller.set_movement(0.0, 0.0)
 
                 # Detecta se está preso tentando bater através de um muro (câmera parada + alvo fora do melee_stop)
-                if dist > melee_stop_px and self.stuck_detector.update(frame, True):
+                if self.stuck_detector.update(shift, moving):
                     if self._combat_stuck_since is None:
                         self._combat_stuck_since = now
                     elif (now - self._combat_stuck_since) >= 1.2:
@@ -192,7 +196,7 @@ class MicroFSM:
                 if gave_up:
                     self._ignore_switch_until = now + 3.0
                 else:
-                    self._check_stuck(frame, moving, (sx, sy), perpendicular=True)
+                    self._check_stuck(shift, moving, (sx, sy), perpendicular=True)
                 return
 
         # 5. Coletar loot próximo quando não há inimigos na tela (contornando muros pelo A*)
@@ -201,7 +205,7 @@ class MicroFSM:
             nearest_loot = self._nearest(player_center, loots)
             (sx, sy), gave_up = self._steer_to(nearest_loot.center, (w, h), grid, rays, now)
             moving = self.controller.set_movement(sx, sy)
-            if gave_up or self._check_stuck(frame, moving, (sx, sy)):
+            if gave_up or self._check_stuck(shift, moving, (sx, sy)):
                 # Evita insistir em loot atrás de parede ou falso positivo fora da arena
                 self._ignore_loot_until = now + 3.0
             return
@@ -223,7 +227,7 @@ class MicroFSM:
             )
             self._current_heading = (sx, sy)
         moving = self.controller.set_movement(sx, sy)
-        self._check_stuck(frame, moving, (sx, sy))
+        self._check_stuck(shift, moving, (sx, sy))
 
     def _steer_to(
         self,
@@ -285,12 +289,12 @@ class MicroFSM:
 
     def _check_stuck(
         self,
-        frame: np.ndarray,
+        shift: CameraShift | None,
         is_moving: bool,
         current_dir: tuple[float, float],
         perpendicular: bool = False,
     ) -> bool:
-        if self.stuck_detector.update(frame, is_moving):
+        if self.stuck_detector.update(shift, is_moving):
             self._trigger_unstuck(current_dir, perpendicular=perpendicular)
             return True
         return False

@@ -2,7 +2,9 @@ import cv2
 import numpy as np
 import pytest
 
+from src.vision import stuck
 from src.vision.odometry import CameraShift, ExplorationMemory, VisualOdometry
+from src.vision.stuck import StuckDetector
 from tests.scenes import camera_view, make_world
 
 
@@ -140,3 +142,20 @@ def test_reset_limpa_posicao_visitas_e_frame_anterior(world: np.ndarray) -> None
     offsets = np.arange(-1200.0, 1200.0, 40.0)
     assert not odometry.memory.visits_at(offsets, np.zeros_like(offsets)).any()
     assert odometry.update(camera_view(world, 0, 0)) is None
+
+
+def test_travamento_usa_o_deslocamento_da_odometria(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(stuck.time, "monotonic", lambda: now[0])
+    detector = StuckDetector(timeout_seconds=0.5, min_camera_shift=0.35)
+    still, walking = CameraShift(0.05, 0.0, 0.99), CameraShift(1.5, 0.0, 0.9)
+
+    assert not detector.update(None, True)
+    assert not detector.update(still, True)
+    now[0] += 0.6
+    assert detector.update(still, True)
+    assert not detector.update(walking, True)  # voltou a andar
+    assert not detector.update(still, True)
+    now[0] += 0.6
+    assert not detector.update(still, False)  # parado de propósito
+    assert not detector.update(still, True)
