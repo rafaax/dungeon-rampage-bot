@@ -27,7 +27,7 @@ EXPLORE_DIRECTIONS: list[tuple[float, float]] = [
 ]
 
 # Tempo sem caminho até o alvo antes de desistir dele. Tolera falhas de poucos frames na máscara.
-ISOLATED_TIMEOUT_SECONDS = 1.5
+ISOLATED_TIMEOUT_SECONDS = 0.6
 # Tempo perseguindo área nova sem descobrir nenhum bloco antes de desistir do destino. Cruzar meia
 # tela até a fronteira leva cerca de 3s.
 EXPLORE_STALL_SECONDS = 5.0
@@ -149,17 +149,27 @@ class MicroFSM:
 
         # 3. Inimigos visíveis: primeiro PERSEGUE (sem bater no ar), só ATACA dentro do alcance
         if enemies:
-            nearest = self._nearest(player_center, enemies)
+            ordered = sorted(
+                enemies,
+                key=lambda d: math.hypot(d.center[0] - player_center[0], d.center[1] - player_center[1]),
+            )
+            nearest = ordered[0]
             dx, dy, dist = self._vector_to(player_center, nearest.center)
 
             if dist > attack_range_px:
-                # Se acabou de travar tentando alcançar inimigos em outra sala, ignora-os para explorar a saída
+                # Se acabou de travar tentando alcançar inimigos em outra sala/jaula, ignora-os para explorar
                 if now < self._ignore_far_enemies_until:
                     pass
                 else:
                     self.state = MicroState.CHASE
                     self._combat_stuck_since = None
-                    (sx, sy), gave_up = self._steer_to(nearest.center, (w, h), grid, rays, now)
+                    # Prefere o inimigo mais próximo com caminho real no A* (pula bichos presos em jaulas)
+                    chosen = nearest
+                    for cand in ordered[:4]:
+                        if self.navigator.plan_to(grid, (cand.center[0] / w, cand.center[1] / h)) is not None:
+                            chosen = cand
+                            break
+                    (sx, sy), gave_up = self._steer_to(chosen.center, (w, h), grid, rays, now)
                     moving = self.controller.set_movement(sx, sy)
                     if gave_up or self._check_stuck(shift, moving, (sx, sy), perpendicular=True):
                         self._ignore_far_enemies_until = now + (8.0 if gave_up else 4.0)
