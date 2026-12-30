@@ -106,15 +106,15 @@ class VisualNavigator:
         kernel = np.ones((3, 3), dtype=np.uint8)
         mask = cv2.dilate(edges, kernel, iterations=1)
 
-        # Remove o dragão pet verde da máscara para que ele nunca bloqueie os raios
+        # Remove o dragão pet verde da máscara (dilatação curta para não abrir buraco em muros atrás dele)
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
         pet_green = cv2.inRange(hsv, np.array((40, 130, 80)), np.array((85, 255, 255)))
-        pet_green = cv2.dilate(pet_green, np.ones((7, 7), dtype=np.uint8), iterations=1)
+        pet_green = cv2.dilate(pet_green, np.ones((3, 3), dtype=np.uint8), iterations=1)
         mask[pet_green > 0] = 0
 
-        # Remove o próprio personagem e o nome flutuante acima da cabeça
+        # Remove apenas a área compacta do próprio personagem (sem invadir muros acima da cabeça)
         cx, cy = self.work_w // 2, self.work_h // 2
-        mask[max(0, cy - 26):min(self.work_h, cy + 16), max(0, cx - 20):min(self.work_w, cx + 20)] = 0
+        mask[max(0, cy - 10):min(self.work_h, cy + 10), max(0, cx - 10):min(self.work_w, cx + 10)] = 0
 
         # Remove regiões de inimigos e loot do mapa de obstáculos (queremos ir até eles)
         sx = self.work_w / orig_w

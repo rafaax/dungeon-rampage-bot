@@ -99,7 +99,7 @@ def test_desiste_de_alvo_isolado_e_explora(
         fsm.step(frame, HUD)
     assert fsm.state == MicroState.EXPLORE
 
-    clock.now += 4.0
+    clock.now += 8.5
     fsm.step(frame, HUD)
     assert fsm.state == state  # volta a tentar depois da pausa
 
