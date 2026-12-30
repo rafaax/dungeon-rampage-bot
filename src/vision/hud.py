@@ -35,6 +35,11 @@ def _rightmost_fill_ratio(
     for lower, upper in hsv_ranges:
         mask = cv2.bitwise_or(mask, cv2.inRange(hsv, np.array(lower), np.array(upper)))
 
+    # A borda dos números tem a cor da barra, mas só 1 ou 2 pixels de espessura. Sem descartá-la, uma
+    # barra quase vazia é lida até o fim do texto (37/243 virava 73%).
+    thickness = max(2, round(crop.shape[0] * 0.2))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((thickness, thickness), dtype=np.uint8))
+
     col_hits = (mask > 0).mean(axis=0) > col_threshold
     indices = np.where(col_hits)[0]
     if len(indices) == 0:
@@ -55,7 +60,8 @@ class HudReader:
 
         hp_ratio = _rightmost_fill_ratio(
             hp_crop,
-            [((0, 140, 130), (10, 255, 255)), ((170, 140, 130), (180, 255, 255))],
+            # O brilho mínimo exclui o rastro escuro do dano recente, que ainda encolhe até a vida real
+            [((0, 140, 205), (10, 255, 255)), ((170, 140, 205), (180, 255, 255))],
         )
         mana_ratio = _rightmost_fill_ratio(
             mana_crop,

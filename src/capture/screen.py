@@ -48,6 +48,21 @@ def _get_client_region(hwnd: int) -> Optional[WindowRegion]:
     return WindowRegion(left=pt.x, top=pt.y, width=width, height=height)
 
 
+def fit_game_area(region: WindowRegion) -> WindowRegion:
+    """Recorta as faixas que o jogo desenha para manter 16:9 quando a janela tem outra proporção.
+
+    Com elas dentro do frame, todas as posições normalizadas da HUD saem do lugar.
+    """
+    width = min(region.width, round(region.height * 16 / 9))
+    height = min(region.height, round(region.width * 9 / 16))
+    return WindowRegion(
+        left=region.left + (region.width - width) // 2,
+        top=region.top + (region.height - height) // 2,
+        width=width,
+        height=height,
+    )
+
+
 def find_window_by_process(process_name: str) -> Optional[tuple[int, WindowRegion]]:
     """Localiza (hwnd, client_rect) da janela principal pertencente ao .exe."""
     target = process_name.lower()
@@ -95,7 +110,8 @@ class ScreenCapture:
         if self.process_name:
             found = find_window_by_process(self.process_name)
             if found is not None:
-                self._hwnd, self._region = found
+                self._hwnd = found[0]
+                self._region = fit_game_area(found[1])
                 return self._region
 
         import pygetwindow as gw
