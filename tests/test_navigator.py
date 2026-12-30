@@ -275,7 +275,7 @@ def test_corpo_e_nome_do_personagem_nao_viram_parede(nav: VisualNavigator, floor
         draw_player(frame)
         odometry.update(frame)
         mask = nav.build_obstacle_mask(frame, wall_memory=odometry.walls)
-        assert not mask[80:100, 150:170].any()
+        assert not mask[64:106, 140:180].any()
 
 
 def test_deteccao_colada_no_personagem_abre_a_parede_lembrada(nav: VisualNavigator, floor: np.ndarray) -> None:
@@ -310,3 +310,19 @@ def test_celula_inicial_e_a_padrao_quando_ela_esta_livre_ou_sem_opcao(nav: Visua
     grid = nav.build_grid(mask)
     assert grid.start == (32, 18)
     assert not grid.blocked[18, 32]
+
+
+def test_nome_do_personagem_nao_fecha_corredor_estreito(nav: VisualNavigator, floor: np.ndarray) -> None:
+    # O nome emenda com as paredes dos dois lados e anda junto com o personagem
+    odometry = VisualOdometry()
+    for step in range(15):
+        frame = camera_view(floor, 0, -8 * step)
+        for x1, x2 in ((300, 545), (735, 980)):
+            cv2.rectangle(frame, (x1, 0), (x2, 720), (40, 40, 40), -1)
+        draw_player(frame)
+        odometry.update(frame)
+        grid = nav.build_grid(nav.build_obstacle_mask(frame, wall_memory=odometry.walls))
+        path = nav.plan_explore(grid, preferred=(0.0, -1.0), current_heading=(0.0, -1.0))
+        assert path is not None
+        assert path.goal[1] == 4
+        assert path.direction == pytest.approx((0.0, -1.0))

@@ -69,8 +69,9 @@ class VisualNavigator:
     # Faixas da HUD superior e do chat inferior (fração da altura)
     HUD_TOP = 0.11
     HUD_BOTTOM = 0.89
-    # Alcance a partir do centro, em pixels da imagem de trabalho. PLAYER_GAP é o quadrado apagado da
-    # máscara. BODY é a área maior onde corpo, arma e nome desenham contornos que não são parede.
+    # Alcance a partir do centro, em pixels da imagem de trabalho. BODY é a área onde corpo, arma e nome
+    # desenham contornos que não são parede. Sem memória de paredes para repor o que há atrás dela,
+    # apaga só o quadrado PLAYER_GAP.
     PLAYER_GAP = 10
     BODY_SIDE, BODY_ABOVE, BODY_BELOW = 20, 26, 16
     # Ponto onde o personagem está pisando, livre por definição. Maior que isto, apagaria a parede encostada
@@ -160,17 +161,17 @@ class VisualNavigator:
             y2 = min(self.work_h, int(det.y2 * sy) + 2)
             targets[y1:y2, x1:x2] = True
 
-        # Apaga apenas a área compacta do próprio personagem (sem invadir muros acima da cabeça) e
-        # repõe as paredes que já tinham sido vistas ali
-        gap = self._around_player(self.PLAYER_GAP, self.PLAYER_GAP, self.PLAYER_GAP)
+        # Apaga o próprio personagem. Com memória, troca a área inteira do corpo e do nome pelas paredes
+        # já vistas ali: em um corredor, o nome emenda com os objetos ao lado e fecha a passagem.
         if wall_memory is None:
-            mask[gap] = 0
+            mask[self._around_player(self.PLAYER_GAP, self.PLAYER_GAP, self.PLAYER_GAP)] = 0
         else:
+            body = self._around_player(self.BODY_SIDE, self.BODY_ABOVE, self.BODY_BELOW)
             hidden = targets | (pet_green > 0)
-            hidden[self._around_player(self.BODY_SIDE, self.BODY_ABOVE, self.BODY_BELOW)] = True
+            hidden[body] = True
             wall_memory.observe(mask, hidden)
             wall_memory.clear(self._around_player(self.FOOTING, self.FOOTING, self.FOOTING))
-            mask[gap] = np.where(wall_memory.walls()[gap], 255, 0)
+            mask[body] = np.where(wall_memory.walls()[body], 255, 0)
         mask[targets] = 0
 
         # Marca a HUD superior e a barra de chat inferior como bloqueadas
