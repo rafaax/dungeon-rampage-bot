@@ -61,6 +61,7 @@ stuck_recorder:
   enabled: true
   no_progress_seconds: 4.0
   min_progress: 80 # deslocamento que conta como progresso, em pixels de uma tela 1280x720
+  no_discovery_seconds: 20.0 # explorando sem descobrir área nova, mesmo que esteja andando
   unstuck_repeat_count: 2
   unstuck_window_seconds: 8.0
   min_interval_seconds: 10.0

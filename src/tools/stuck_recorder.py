@@ -53,6 +53,7 @@ class StuckRecorder:
         enabled: bool = True,
         no_progress_seconds: float = 4.0,
         min_progress: float = 80.0,
+        no_discovery_seconds: float = 20.0,
         unstuck_repeat_count: int = 2,
         unstuck_window_seconds: float = 8.0,
         min_interval_seconds: float = 10.0,
@@ -62,6 +63,7 @@ class StuckRecorder:
         self.enabled = enabled
         self.no_progress_seconds = no_progress_seconds
         self.min_progress = min_progress
+        self.no_discovery_seconds = no_discovery_seconds
         self.unstuck_window_seconds = unstuck_window_seconds
         self.min_interval_seconds = min_interval_seconds
         self.max_files = max(1, max_files)
@@ -76,6 +78,8 @@ class StuckRecorder:
         self._anchor: tuple[float, float] | None = None
         self._anchor_at = 0.0
         self._observed_at = 0.0
+        self._discovered = -1
+        self._aimless_seconds = 0.0
         self._unstuck_times.clear()
         self._unstuck_pending = False
 
@@ -88,18 +92,30 @@ class StuckRecorder:
         """Chamado uma vez por frame. Devolve o arquivo salvo, se este frame gerou um."""
         if not self.enabled:
             return None
+        aimless_seconds = self._count_aimless(snapshot, now)  # antes de _still_seconds atualizar o relógio
         still_seconds = self._still_seconds(snapshot, now)
         repeated_unstuck = self._consume_repeated_unstuck()
         if repeated_unstuck:
             reason = f"UNSTUCK {len(self._unstuck_times)}x em {self._unstuck_times[-1] - self._unstuck_times[0]:.1f}s"
         elif still_seconds > self.no_progress_seconds:
             reason = f"sem progresso ha {still_seconds:.1f}s"
+        elif aimless_seconds > self.no_discovery_seconds:
+            reason = f"sem area nova ha {aimless_seconds:.0f}s"
         else:
             return None
         if now - self._saved_at < self.min_interval_seconds:
             return None
         self._saved_at = now  # vale também para falha de gravação, que não deve se repetir a cada frame
         return self._save(snapshot, reason)
+
+    def _count_aimless(self, snapshot: StuckSnapshot, now: float) -> float:
+        """Tempo explorando sem descobrir nenhum bloco do mapa. Pega quem anda em círculos largos."""
+        if snapshot.memory.discovered != self._discovered:
+            self._discovered = snapshot.memory.discovered
+            self._aimless_seconds = 0.0
+        elif snapshot.state == MicroState.EXPLORE:
+            self._aimless_seconds += min(now - self._observed_at, MAX_FRAME_GAP_SECONDS)
+        return self._aimless_seconds
 
     def _still_seconds(self, snapshot: StuckSnapshot, now: float) -> float:
         """Tempo andando sem se afastar min_progress do ponto de referência. Pega também voltas curtas."""

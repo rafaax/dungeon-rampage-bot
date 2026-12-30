@@ -198,3 +198,17 @@ def test_snapshot_mostra_caminho_direcao_e_deteccoes(run: Run) -> None:
     run.hold(snapshot, 4.2)
     image = cv2.imdecode(np.frombuffer(run.saved[0].read_bytes(), np.uint8), cv2.IMREAD_COLOR)
     assert image is not None and image.shape == original.shape
+
+
+def test_grava_quem_explora_em_circulos_sem_area_nova(run: Run) -> None:
+    snapshot = make_snapshot()
+    lap = [(12.0, 0.0), (0.0, 12.0), (-12.0, 0.0), (0.0, -12.0)]
+    # As primeiras voltas descobrem a área; as seguintes passam só pelo que já foi visitado
+    for _ in range(4):
+        for step in lap:
+            run.hold(snapshot, 1.0, step)
+    assert not run.saved
+    for _ in range(5):
+        for step in lap:
+            run.hold(snapshot, 1.0, step)
+    assert run.saved

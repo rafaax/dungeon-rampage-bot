@@ -275,7 +275,7 @@ def test_corpo_e_nome_do_personagem_nao_viram_parede(nav: VisualNavigator, floor
         draw_player(frame)
         odometry.update(frame)
         mask = nav.build_obstacle_mask(frame, wall_memory=odometry.walls)
-        assert not mask[80:100, 150:170].any()
+        assert not mask[64:106, 140:180].any()
 
 
 def test_deteccao_colada_no_personagem_abre_a_parede_lembrada(nav: VisualNavigator, floor: np.ndarray) -> None:
@@ -310,3 +310,44 @@ def test_celula_inicial_e_a_padrao_quando_ela_esta_livre_ou_sem_opcao(nav: Visua
     grid = nav.build_grid(mask)
     assert grid.start == (32, 18)
     assert not grid.blocked[18, 32]
+
+
+def test_nome_do_personagem_nao_fecha_corredor_estreito(nav: VisualNavigator, floor: np.ndarray) -> None:
+    # O nome emenda com as paredes dos dois lados e anda junto com o personagem
+    odometry = VisualOdometry()
+    for step in range(15):
+        frame = camera_view(floor, 0, -8 * step)
+        for x1, x2 in ((300, 545), (735, 980)):
+            cv2.rectangle(frame, (x1, 0), (x2, 720), (40, 40, 40), -1)
+        draw_player(frame)
+        odometry.update(frame)
+        grid = nav.build_grid(nav.build_obstacle_mask(frame, wall_memory=odometry.walls))
+        path = nav.plan_explore(grid, preferred=(0.0, -1.0), current_heading=(0.0, -1.0))
+        assert path is not None
+        assert path.goal[1] == 4
+        assert path.direction == pytest.approx((0.0, -1.0))
+
+
+def test_chao_a_vista_desmente_a_parede_lembrada(nav: VisualNavigator, floor: np.ndarray) -> None:
+    # O dragão passou ao lado do personagem e a memória guardou os contornos dele
+    odometry = VisualOdometry()
+    ghost = np.zeros((180, 320), dtype=np.uint8)
+    ghost[95:103, 142:148] = 255
+    for _ in range(5):
+        odometry.walls.observe(ghost, np.zeros(ghost.shape, dtype=bool))
+    frame = camera_view(floor, 0, 0)
+    draw_player(frame)
+    for _ in range(6):
+        mask = nav.build_obstacle_mask(frame, wall_memory=odometry.walls)
+    assert not mask[95:103, 142:148].any()
+
+
+def test_passagem_e_chao_mesmo_com_contornos(nav: VisualNavigator) -> None:
+    river_with_bridge = [(300, 80, 420, 640)]
+    target = normalized(150, 360)
+    frame = make_frame(river_with_bridge)
+    assert nav.plan_to(nav.build_grid(nav.build_obstacle_mask(frame)), target) is None
+    grid = nav.build_grid(nav.build_obstacle_mask(frame, passages=[(280, 300, 440, 420)]))
+    path = nav.plan_to(grid, target)
+    assert path is not None
+    assert_walkable(grid, path)

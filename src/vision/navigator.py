@@ -40,6 +40,7 @@ class NavGrid:
     blocked: np.ndarray  # walls + margem do personagem
     openness: np.ndarray  # distância, em células, até a parede mais próxima
     start: Cell  # célula do personagem
+    hazard: np.ndarray | None = None  # True onde pisar é possível, mas arriscado (placas de espinhos)
 
     @property
     def cols(self) -> int:
@@ -69,8 +70,9 @@ class VisualNavigator:
     # Faixas da HUD superior e do chat inferior (fração da altura)
     HUD_TOP = 0.11
     HUD_BOTTOM = 0.89
-    # Alcance a partir do centro, em pixels da imagem de trabalho. PLAYER_GAP é o quadrado apagado da
-    # máscara. BODY é a área maior onde corpo, arma e nome desenham contornos que não são parede.
+    # Alcance a partir do centro, em pixels da imagem de trabalho. BODY é a área onde corpo, arma e nome
+    # desenham contornos que não são parede. Sem memória de paredes para repor o que há atrás dela,
+    # apaga só o quadrado PLAYER_GAP.
     PLAYER_GAP = 10
     BODY_SIDE, BODY_ABOVE, BODY_BELOW = 20, 26, 16
     # Ponto onde o personagem está pisando, livre por definição. Maior que isto, apagaria a parede encostada
@@ -79,6 +81,8 @@ class VisualNavigator:
     STRAIGHT_COST = 10
     DIAGONAL_EXTRA = 4
     NEAR_WALL_COST = 8
+    # Por célula de armadilha: vale um desvio longo, mas não impede a travessia quando é o único caminho
+    HAZARD_COST = 100
     # Penalidade de destino já visitado na exploração. Supera a soma dos outros critérios, então uma
     # área nova ganha mesmo no sentido oposto; entre visitadas, ganha a de menos passagens.
     VISITED_PENALTY = 5.0
@@ -116,11 +120,13 @@ class VisualNavigator:
         frame: np.ndarray,
         detections: Sequence[Detection] = (),
         wall_memory: WallMemory | None = None,
+        passages: Sequence[tuple[int, int, int, int]] = (),
     ) -> np.ndarray:
         """Máscara com 255 onde há obstáculo.
 
         O personagem esconde as paredes coladas nele. Com wall_memory, que deve receber o passo do
         personagem a cada frame, elas são repostas pelo que foi visto antes de ele encostar.
+        passages são áreas (x1, y1, x2, y2) do frame que têm contornos, mas são chão, como uma ponte.
         """
         orig_h, orig_w = frame.shape[:2]
         small = cv2.resize(frame, (self.work_w, self.work_h), interpolation=cv2.INTER_AREA)
@@ -149,28 +155,31 @@ class VisualNavigator:
         pet_green = cv2.dilate(pet_green, np.ones((5, 5), dtype=np.uint8), iterations=1)
         mask[pet_green > 0] = 0
 
-        # Regiões de inimigos e loot saem do mapa de obstáculos (queremos ir até eles)
+        # Inimigos, loot e passagens saem do mapa de obstáculos (queremos ir até eles)
         sx = self.work_w / orig_w
         sy = self.work_h / orig_h
         targets = np.zeros(mask.shape, dtype=bool)
-        for det in detections:
-            x1 = max(0, int(det.x1 * sx) - 2)
-            y1 = max(0, int(det.y1 * sy) - 2)
-            x2 = min(self.work_w, int(det.x2 * sx) + 2)
-            y2 = min(self.work_h, int(det.y2 * sy) + 2)
+        for left, up, right, down in [(d.x1, d.y1, d.x2, d.y2) for d in detections] + list(passages):
+            x1 = max(0, int(left * sx) - 2)
+            y1 = max(0, int(up * sy) - 2)
+            x2 = min(self.work_w, int(right * sx) + 2)
+            y2 = min(self.work_h, int(down * sy) + 2)
             targets[y1:y2, x1:x2] = True
 
-        # Apaga apenas a área compacta do próprio personagem (sem invadir muros acima da cabeça) e
-        # repõe as paredes que já tinham sido vistas ali
-        gap = self._around_player(self.PLAYER_GAP, self.PLAYER_GAP, self.PLAYER_GAP)
+        # Apaga o próprio personagem. Com memória, troca a área inteira do corpo e do nome pelas paredes
+        # já vistas ali: em um corredor, o nome emenda com os objetos ao lado e fecha a passagem.
         if wall_memory is None:
-            mask[gap] = 0
+            mask[self._around_player(self.PLAYER_GAP, self.PLAYER_GAP, self.PLAYER_GAP)] = 0
         else:
+            body = self._around_player(self.BODY_SIDE, self.BODY_ABOVE, self.BODY_BELOW)
             hidden = targets | (pet_green > 0)
-            hidden[self._around_player(self.BODY_SIDE, self.BODY_ABOVE, self.BODY_BELOW)] = True
+            # Só está escondido o que fica perto de um contorno do corpo ou na coluna dele. Chão à vista
+            # desmente a memória, que pode ter guardado o dragão ou um inimigo que passou por ali.
+            hidden[body] |= cv2.dilate(mask, np.ones((5, 5), dtype=np.uint8))[body] > 0
+            hidden[self._around_player(self.PLAYER_GAP, self.BODY_ABOVE, self.PLAYER_GAP)] = True
             wall_memory.observe(mask, hidden)
             wall_memory.clear(self._around_player(self.FOOTING, self.FOOTING, self.FOOTING))
-            mask[gap] = np.where(wall_memory.walls()[gap], 255, 0)
+            mask[body] = np.where(wall_memory.walls()[body], 255, 0)
         mask[targets] = 0
 
         # Marca a HUD superior e a barra de chat inferior como bloqueadas
@@ -220,6 +229,15 @@ class VisualNavigator:
             openness=openness,
             start=(sx, sy),
         )
+
+    @staticmethod
+    def mark_hazards(grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], frame_size: tuple[int, int]) -> None:
+        """Marca áreas (x1, y1, x2, y2) do frame que o A* só deve cruzar se não houver outro caminho."""
+        grid.hazard = np.zeros(grid.blocked.shape, dtype=bool)
+        scale_x, scale_y = grid.cols / frame_size[0], grid.rows / frame_size[1]
+        for x1, y1, x2, y2 in boxes:
+            rows = slice(int(y1 * scale_y), math.ceil(y2 * scale_y))
+            grid.hazard[rows, int(x1 * scale_x) : math.ceil(x2 * scale_x)] = True
 
     def _start_cell(self, fill: np.ndarray) -> Cell:
         """Célula do personagem, sem ficar em cima de uma parede encostada nele.
@@ -380,12 +398,14 @@ class VisualNavigator:
         return labels == labels[start[1], start[0]]
 
     def _make_path(self, grid: NavGrid, blocked: np.ndarray, goal: Cell) -> NavPath | None:
-        cells = self._astar(blocked, grid.openness, grid.start, goal)
+        cells = self._astar(blocked, grid.openness, grid.start, goal, grid.hazard)
         if cells is None:
             return None
         if len(cells) == 1:
             return NavPath(cells=cells, waypoint=goal, direction=(0.0, 0.0))
 
+        # O atalho em linha reta não pode passar por uma armadilha que o caminho contornou
+        blocked = blocked if grid.hazard is None else blocked | grid.hazard
         waypoint = cells[1]
         for cell in cells[2 : self.lookahead_cells + 1]:
             if not self._line_is_free(blocked, grid.start, cell):
@@ -420,12 +440,21 @@ class VisualNavigator:
         return True
 
     @classmethod
-    def _astar(cls, blocked: np.ndarray, openness: np.ndarray, start: Cell, goal: Cell) -> list[Cell] | None:
+    def _astar(
+        cls,
+        blocked: np.ndarray,
+        openness: np.ndarray,
+        start: Cell,
+        goal: Cell,
+        hazard: np.ndarray | None = None,
+    ) -> list[Cell] | None:
         """A* em 8 direções sem cortar quinas, com preferência por passar longe das paredes."""
         # Borda bloqueada de 1 célula dispensa checar limites; bytes são rápidos de indexar
         wall = np.pad(blocked, 1, constant_values=True).astype(np.uint8).tobytes()
         near_wall = np.pad(openness < 3.0, 1).astype(np.uint8) * cls.NEAR_WALL_COST
-        extra = near_wall.tobytes()
+        if hazard is not None:
+            near_wall = near_wall + np.pad(hazard, 1).astype(np.uint8) * np.uint8(cls.HAZARD_COST)
+        extra = near_wall.astype(np.uint8).tobytes()
         stride = blocked.shape[1] + 2
         src = (start[1] + 1) * stride + start[0] + 1
         dst = (goal[1] + 1) * stride + goal[0] + 1

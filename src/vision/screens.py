@@ -49,6 +49,7 @@ class ScreenDetector:
         )
         self.match_scale = match_scale
         self._templates: dict[str, np.ndarray] = {}
+        self._full_templates: dict[str, np.ndarray] = {}  # sem reduzir, para leituras locais precisas
         self._load_templates()
 
     def _load_templates(self) -> None:
@@ -58,6 +59,7 @@ class ScreenDetector:
             img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
             if img is None:
                 continue
+            self._full_templates[img_path.stem] = img
             if self.match_scale != 1.0:
                 new_w = max(1, int(img.shape[1] * self.match_scale))
                 new_h = max(1, int(img.shape[0] * self.match_scale))
@@ -121,6 +123,42 @@ class ScreenDetector:
     ) -> Optional[tuple[int, int, float]]:
         """Retorna (x, y, score) na resolução original do frame, ou None."""
         return self._match_in_frame(frame, name, threshold, anchor)
+
+    def find_all(self, frame: np.ndarray, name: str, threshold: float) -> list[tuple[float, float, float]]:
+        """Todas as ocorrências do template: centro (x, y) na resolução dos templates e semelhança."""
+        template = self._templates.get(name)
+        if template is None:
+            return []
+        search_area = cv2.resize(frame, self.canonical_size, interpolation=cv2.INTER_AREA)
+        scores = cv2.matchTemplate(search_area, template, cv2.TM_CCOEFF_NORMED)
+        th, tw = template.shape[:2]
+        found = []
+        while True:
+            _, score, _, (x, y) = cv2.minMaxLoc(scores)
+            if not score >= threshold:
+                return found
+            found.append(((x + tw / 2) / self.match_scale, (y + th / 2) / self.match_scale, float(score)))
+            # Apaga a vizinhança para a próxima volta achar outra ocorrência
+            top, left = max(0, y - th // 3), max(0, x - tw // 2)
+            scores[top : y + th // 3 + 1, left : x + tw // 2 + 1] = -1.0
+
+    def score_near(self, frame: np.ndarray, name: str, center: tuple[float, float], radius: int) -> float:
+        """Melhor semelhança do template perto de um ponto, em resolução cheia, ou -1 fora da tela."""
+        template = self._full_templates.get(name)
+        if template is None:
+            return -1.0
+        th, tw = template.shape[:2]
+        width, height = self.canonical_size[0] / self.match_scale, self.canonical_size[1] / self.match_scale
+        x1, y1 = max(0, round(center[0] - tw / 2) - radius), max(0, round(center[1] - th / 2) - radius)
+        x2 = min(int(width), round(center[0] + tw / 2) + radius)
+        y2 = min(int(height), round(center[1] + th / 2) + radius)
+        if x2 - x1 < tw or y2 - y1 < th:
+            return -1.0
+        scale_x, scale_y = frame.shape[1] / width, frame.shape[0] / height
+        crop = frame[round(y1 * scale_y) : round(y2 * scale_y), round(x1 * scale_x) : round(x2 * scale_x)]
+        if crop.shape[:2] != (y2 - y1, x2 - x1):
+            crop = cv2.resize(crop, (x2 - x1, y2 - y1), interpolation=cv2.INTER_AREA)
+        return float(cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED).max())
 
     def detect_screen(self, frame: np.ndarray) -> GameScreen:
         """Detecta a tela atual recortando e redimensionando apenas as ROIs pequenas."""

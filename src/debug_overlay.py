@@ -21,10 +21,12 @@ from src.fsm.micro import SWITCH_CLEAR_RADIUS
 from src.vision.detector import Detection, ObjectDetector
 from src.vision.hud import HudReader
 from src.vision.navigator import VisualNavigator
-from src.vision.odometry import VisualOdometry
+from src.vision.odometry import ExplorationMemory, VisualOdometry
 from src.vision.overlay import (
     draw_detections, draw_direction, draw_grid, draw_path, draw_rays, draw_roi, draw_status,
 )
+from src.vision.spikes import SpikeTracker
+from src.vision.passages import PassageTracker
 from src.vision.screens import GameScreen, ScreenDetector
 
 # Telas fora da fase, onde a Macro-FSM também zera a memória de exploração
@@ -113,12 +115,22 @@ def annotate_frame(
 
     if screen == GameScreen.IN_DUNGEON and navigator is not None:
         wall_memory = odometry.walls if odometry is not None else None
-        mask = navigator.build_obstacle_mask(frame, detections, wall_memory=wall_memory)
+        # Sem estado entre frames: mostra passagens e espinhos só enquanto são reconhecidos na tela
+        position = memory or ExplorationMemory()
+        spikes = SpikeTracker(screen_detector)
+        spikes.update(frame, position, now=0.0)
+        passages = PassageTracker(screen_detector).update(frame, position, search_all=True)
+        passages += spikes.boxes(frame, position, spikes=True)
+        mask = navigator.build_obstacle_mask(frame, detections, wall_memory=wall_memory, passages=passages)
         rays = navigator.scan(mask)
         grid = navigator.build_grid(mask)
+        traps = spikes.boxes(frame, position)
+        navigator.mark_hazards(grid, traps, (frame.shape[1], frame.shape[0]))
         h, w = canvas.shape[:2]
         draw_grid(canvas, grid, memory)
         draw_rays(canvas, rays)
+        for x1, y1, x2, y2 in traps:
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), (255, 0, 255), 2)
         cx, cy = w // 2, h // 2
 
         target = _pick_target(detections, switch, config, (w, h))
