@@ -90,6 +90,8 @@ class VisualNavigator:
         wall_fill_ratio: float = 0.25,
         inflate_cells: int = 1,
         lookahead_cells: int = 6,
+        min_obstacle_area: int = 190,
+        min_obstacle_span: int = 20,
     ) -> None:
         self.work_w, self.work_h = work_size
         self.start_radius = start_radius
@@ -97,6 +99,8 @@ class VisualNavigator:
         self.grid_w, self.grid_h = grid_size
         self.wall_fill_ratio = wall_fill_ratio
         self.lookahead_cells = lookahead_cells
+        self.min_obstacle_area = min_obstacle_area
+        self.min_obstacle_span = min_obstacle_span
         size = 2 * inflate_cells + 1
         self._inflate_kernel = np.ones((size, size), dtype=np.uint8)
 
@@ -115,10 +119,21 @@ class VisualNavigator:
         kernel = np.ones((3, 3), dtype=np.uint8)
         mask = cv2.dilate(edges, kernel, iterations=1)
 
+        # Descarta detalhes isolados pequenos no chão (rachaduras, caveirinhas, flechas, capacetes)
+        # preservando estruturas contínuas (muros, pilares, cercas e portões)
+        if self.min_obstacle_area > 0:
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            for lbl in range(1, num_labels):
+                area = stats[lbl, cv2.CC_STAT_AREA]
+                bw = stats[lbl, cv2.CC_STAT_WIDTH]
+                bh = stats[lbl, cv2.CC_STAT_HEIGHT]
+                if area < self.min_obstacle_area and max(bw, bh) < self.min_obstacle_span:
+                    mask[labels == lbl] = 0
+
         # Remove o dragão pet verde da máscara (dilatação curta para não abrir buraco em muros atrás dele)
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
         pet_green = cv2.inRange(hsv, np.array((40, 130, 80)), np.array((85, 255, 255)))
-        pet_green = cv2.dilate(pet_green, np.ones((3, 3), dtype=np.uint8), iterations=1)
+        pet_green = cv2.dilate(pet_green, np.ones((5, 5), dtype=np.uint8), iterations=1)
         mask[pet_green > 0] = 0
 
         # Remove apenas a área compacta do próprio personagem (sem invadir muros acima da cabeça)

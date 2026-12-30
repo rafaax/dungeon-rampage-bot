@@ -108,7 +108,8 @@ def test_loot_encostado_na_parede_e_alcancavel(nav: VisualNavigator) -> None:
     assert_walkable(grid, path)
 
 
-def test_contornos_do_botao_de_chao_nao_o_isolam(nav: VisualNavigator) -> None:
+def test_contornos_do_botao_de_chao_nao_o_isolam() -> None:
+    nav = VisualNavigator(min_obstacle_area=0)
     grid = grid_for(nav, [(880, 340, 920, 380)])
     assert nav.plan_to(grid, normalized(900, 360)) is None
     assert nav.plan_to(grid, normalized(900, 360), clear_radius=2) is not None
