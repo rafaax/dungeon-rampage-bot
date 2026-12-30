@@ -143,7 +143,7 @@ class MicroFSM:
         else:
             self._enemy_seen_frames = 0
 
-        mask = self.navigator.build_obstacle_mask(frame, detections)
+        mask = self.navigator.build_obstacle_mask(frame, detections, wall_memory=self.odometry.walls)
         rays = self.navigator.scan(mask)
         grid = self.navigator.build_grid(mask)
         now = time.monotonic()

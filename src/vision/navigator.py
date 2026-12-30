@@ -7,6 +7,7 @@ import numpy as np
 
 from src.vision.detector import Detection
 from src.vision.odometry import VIEW_H, VIEW_W, ExplorationMemory
+from src.vision.wall_memory import WallMemory
 
 # 8 direções unitárias (N, NE, L, SE, S, SO, O, NO)
 RAY_DIRECTIONS: list[tuple[float, float]] = [
@@ -68,6 +69,12 @@ class VisualNavigator:
     # Faixas da HUD superior e do chat inferior (fração da altura)
     HUD_TOP = 0.11
     HUD_BOTTOM = 0.89
+    # Alcance a partir do centro, em pixels da imagem de trabalho. PLAYER_GAP é o quadrado apagado da
+    # máscara. BODY é a área maior onde corpo, arma e nome desenham contornos que não são parede.
+    PLAYER_GAP = 10
+    BODY_SIDE, BODY_ABOVE, BODY_BELOW = 20, 26, 16
+    # Ponto onde o personagem está pisando, que é livre por definição
+    FOOTING = 2
     # Custos inteiros do A*: passo reto, extra da diagonal e penalidade por raspar na parede
     STRAIGHT_COST = 10
     DIAGONAL_EXTRA = 4
@@ -108,7 +115,13 @@ class VisualNavigator:
         self,
         frame: np.ndarray,
         detections: Sequence[Detection] = (),
+        wall_memory: WallMemory | None = None,
     ) -> np.ndarray:
+        """Máscara com 255 onde há obstáculo.
+
+        O personagem esconde as paredes coladas nele. Com wall_memory, que deve receber o passo do
+        personagem a cada frame, elas são repostas pelo que foi visto antes de ele encostar.
+        """
         orig_h, orig_w = frame.shape[:2]
         small = cv2.resize(frame, (self.work_w, self.work_h), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
@@ -136,25 +149,42 @@ class VisualNavigator:
         pet_green = cv2.dilate(pet_green, np.ones((5, 5), dtype=np.uint8), iterations=1)
         mask[pet_green > 0] = 0
 
-        # Remove apenas a área compacta do próprio personagem (sem invadir muros acima da cabeça)
-        cx, cy = self.work_w // 2, self.work_h // 2
-        mask[max(0, cy - 10):min(self.work_h, cy + 10), max(0, cx - 10):min(self.work_w, cx + 10)] = 0
-
-        # Remove regiões de inimigos e loot do mapa de obstáculos (queremos ir até eles)
+        # Regiões de inimigos e loot saem do mapa de obstáculos (queremos ir até eles)
         sx = self.work_w / orig_w
         sy = self.work_h / orig_h
+        targets = np.zeros(mask.shape, dtype=bool)
         for det in detections:
             x1 = max(0, int(det.x1 * sx) - 2)
             y1 = max(0, int(det.y1 * sy) - 2)
             x2 = min(self.work_w, int(det.x2 * sx) + 2)
             y2 = min(self.work_h, int(det.y2 * sy) + 2)
-            mask[y1:y2, x1:x2] = 0
+            targets[y1:y2, x1:x2] = True
+
+        # Apaga apenas a área compacta do próprio personagem (sem invadir muros acima da cabeça) e
+        # repõe as paredes que já tinham sido vistas ali
+        gap = self._around_player(self.PLAYER_GAP, self.PLAYER_GAP, self.PLAYER_GAP)
+        if wall_memory is None:
+            mask[gap] = 0
+        else:
+            hidden = targets | (pet_green > 0)
+            hidden[self._around_player(self.BODY_SIDE, self.BODY_ABOVE, self.BODY_BELOW)] = True
+            wall_memory.observe(mask, hidden)
+            wall_memory.clear(self._around_player(self.FOOTING, self.FOOTING, self.FOOTING))
+            mask[gap] = np.where(wall_memory.walls()[gap], 255, 0)
+        mask[targets] = 0
 
         # Marca a HUD superior e a barra de chat inferior como bloqueadas
         mask[: int(self.HUD_TOP * self.work_h), :] = 255
         mask[int(self.HUD_BOTTOM * self.work_h) :, :] = 255
 
         return mask
+
+    def _around_player(self, side: int, above: int, below: int) -> tuple[slice, slice]:
+        cx, cy = self.work_w // 2, self.work_h // 2
+        return (
+            slice(max(0, cy - above), min(self.work_h, cy + below)),
+            slice(max(0, cx - side), min(self.work_w, cx + side)),
+        )
 
     def build_grid(self, mask: np.ndarray) -> NavGrid:
         """Reduz a máscara de obstáculos a uma grade compacta com margem ao redor das paredes."""

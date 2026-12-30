@@ -1,3 +1,4 @@
+import cv2
 import numpy as np
 import pytest
 
@@ -8,7 +9,7 @@ from src.fsm.states import MicroState
 from src.input.controller import InputController
 from src.vision.detector import Detection
 from src.vision.hud import HudState
-from tests.scenes import CLOSED_ROOM, L_WALL, make_frame
+from tests.scenes import CLOSED_ROOM, L_WALL, camera_view, draw_player, make_floor, make_frame, make_world
 
 
 class FakeDetector:
@@ -110,3 +111,20 @@ def test_explora_ate_a_saida(clock: Clock) -> None:
     fsm.step(make_frame([]), HUD)
     assert fsm.state == MicroState.EXPLORE
     assert fsm.controller._held_keys == {"w"}
+
+
+def test_nao_planeja_atraves_da_parede_em_que_encostou(clock: Clock) -> None:
+    fsm = make_fsm([])
+    floor = make_floor(make_world())
+    for remaining in [*range(160, 0, -8), *[0] * 5]:
+        clock.now += 0.05
+        frame = camera_view(floor, 0, -remaining)
+        # Bloco maciço logo abaixo do personagem, com a face terminando em y=395
+        cv2.rectangle(frame, (0, 395 + remaining), (1280, 720), (40, 40, 40), -1)
+        draw_player(frame)
+        fsm.step(frame, HUD)
+
+    fsm.detector.detections = [box("enemy", 640, 560)]  # type: ignore[attr-defined]
+    fsm.step(frame, HUD)
+    assert fsm.state == MicroState.CHASE
+    assert fsm._path is None

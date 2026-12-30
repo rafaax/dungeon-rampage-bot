@@ -9,6 +9,8 @@ import math
 import cv2
 import numpy as np
 
+from src.vision.wall_memory import WallMemory
+
 # Unidade do espaço global: pixels de um frame 1280x720, seja qual for a resolução capturada
 VIEW_W, VIEW_H = 1280, 720
 
@@ -146,7 +148,7 @@ class ExplorationMemory:
 
 
 class VisualOdometry:
-    """Acumula o deslocamento da câmera na memória de exploração, descartando medidas não confiáveis."""
+    """Acumula o deslocamento da câmera nas memórias da fase, descartando medidas não confiáveis."""
 
     # Limiares medidos em prints reais do jogo. Câmera parada com animação local: até 0.09 px na imagem
     # reduzida. Resposta entre cenas sem relação: até 0.15. Com deslocamento de 80 px: acima de 0.6.
@@ -161,21 +163,31 @@ class VisualOdometry:
     def __init__(self) -> None:
         self.tracker = CameraTracker()
         self.memory = ExplorationMemory()
+        self.walls = WallMemory((VIEW_W, VIEW_H))
 
     def reset(self) -> None:
         self.tracker.reset()
         self.memory.reset()
+        self.walls.reset()
 
     def update(self, frame: np.ndarray) -> CameraShift | None:
         """Atualiza a posição e devolve o deslocamento bruto, para o StuckDetector reaproveitar."""
         shift = self.tracker.update(frame)
-        dx, dy = self._player_step(shift)
-        self.memory.move(dx, dy)
+        step = self._player_step(shift)
+        if step is None:
+            # Sem saber quanto a câmera andou, as paredes lembradas ficariam no lugar errado
+            self.walls.reset()
+            step = (0.0, 0.0)
+        self.memory.move(*step)
+        self.walls.move(*step)
         return shift
 
-    def _player_step(self, shift: CameraShift | None) -> tuple[float, float]:
-        # Comparações na forma positiva para também descartar NaN de frames uniformes
-        if shift is None or not (shift.response >= self.MIN_RESPONSE and shift.magnitude >= self.MIN_SHIFT):
+    def _player_step(self, shift: CameraShift | None) -> tuple[float, float] | None:
+        """Passo do personagem desde o frame anterior, ou None se a medida não é confiável."""
+        # Comparação na forma positiva para também descartar NaN de frames uniformes
+        if shift is None or not shift.response >= self.MIN_RESPONSE:
+            return None
+        if shift.magnitude < self.MIN_SHIFT:
             return 0.0, 0.0
         dx, dy = -shift.dx * self.SCALE_X, -shift.dy * self.SCALE_Y
-        return (dx, dy) if math.hypot(dx, dy) <= self.MAX_STEP else (0.0, 0.0)
+        return (dx, dy) if math.hypot(dx, dy) <= self.MAX_STEP else None

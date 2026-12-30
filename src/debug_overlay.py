@@ -112,7 +112,8 @@ def annotate_frame(
         switch = screen_detector.find_template(frame, "floor_switch", threshold=0.72)
 
     if screen == GameScreen.IN_DUNGEON and navigator is not None:
-        mask = navigator.build_obstacle_mask(frame, detections)
+        wall_memory = odometry.walls if odometry is not None else None
+        mask = navigator.build_obstacle_mask(frame, detections, wall_memory=wall_memory)
         rays = navigator.scan(mask)
         grid = navigator.build_grid(mask)
         h, w = canvas.shape[:2]
