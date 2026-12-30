@@ -13,6 +13,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `detector.py`: detecção de inimigos, loot e obstáculos via YOLO.
   - `navigator.py`: grade 2D de obstáculos e caminho A* local até o alvo ou a saída, com 8 raios como reserva.
   - `odometry.py`: posição do personagem no mapa pelo deslocamento da câmera e memória das áreas visitadas na fase.
+  - `overlay.py`: desenho das anotações de diagnóstico, usado pelo overlay e pelo gravador de travamentos.
   - `stuck.py`: detecção de travamento em paredes/obstáculos quando a câmera não se desloca.
 - `src/fsm/`:
   - `macro.py`: fluxo fora de combate (cidade, seleção de dungeon, voltar fase em caso de mortes consecutivas, avançar fase após farm).
@@ -47,6 +48,15 @@ visitadas (azul) e de fronteira (verde), somente leitura:
 ```powershell
 python -m src.debug_overlay
 ```
+
+## Diagnóstico de travamentos
+
+Durante a execução, o bot salva um snapshot anotado em `logs/stuck/stuck_<data>_<estado>.jpg` quando passa mais
+de 4 segundos andando sem sair do lugar ou quando precisa se destravar 2 vezes em até 8 segundos. A imagem mostra
+o estado, o motivo, a posição estimada, a HUD, as detecções, a grade com o caminho A* e a direção comandada.
+
+Há no mínimo 10 segundos entre snapshots e só os 50 mais recentes são mantidos. Para ajustar esses valores ou
+desligar o gravador (`enabled: false`), edite a seção `stuck_recorder` em `config/settings.yaml`.
 
 ## Testes
 
