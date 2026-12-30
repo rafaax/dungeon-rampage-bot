@@ -263,6 +263,15 @@ class VisualNavigator:
         """Posição de uma ou mais células relativa ao personagem, na unidade do espaço global."""
         return (x - grid.start[0]) * (VIEW_W / grid.cols), (y - grid.start[1]) * (VIEW_H / grid.rows)
 
+    @classmethod
+    def exploration_layers(cls, grid: NavGrid, memory: ExplorationMemory) -> tuple[np.ndarray, np.ndarray]:
+        """Células livres já visitadas e fronteira: as inexploradas alcançáveis que encostam nelas."""
+        ys, xs = np.indices(grid.blocked.shape)
+        visited = memory.visits_at(*cls.cell_offset(grid, xs, ys)) > 0
+        near_visited = cv2.dilate(visited.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)) > 0
+        frontier = near_visited & ~visited & cls._reachable_from(grid.blocked, grid.start)
+        return visited & ~grid.blocked, frontier
+
     @staticmethod
     def _window(cx: int, cy: int, radius: int) -> tuple[slice, slice]:
         return (

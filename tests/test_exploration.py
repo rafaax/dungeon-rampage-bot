@@ -6,6 +6,7 @@ import pytest
 
 from src.capture.screen import WindowRegion
 from src.config import load_config
+from src.debug_overlay import annotate_frame
 from src.fsm import micro
 from src.fsm.macro import MacroFSM
 from src.fsm.states import MicroState
@@ -13,7 +14,7 @@ from src.input.controller import InputController
 from src.vision.detector import Detection
 from src.vision.hud import HudReader, HudState
 from src.vision.navigator import NavGrid, NavPath, VisualNavigator
-from src.vision.odometry import ExplorationMemory
+from src.vision.odometry import ExplorationMemory, VisualOdometry
 from src.vision.screens import GameScreen
 from tests.scenes import Rect, camera_view, make_frame, make_world
 
@@ -135,6 +136,16 @@ def test_memoria_vazia_nao_altera_a_escolha() -> None:
     assert aware.goal == plain.goal
 
 
+def test_fronteira_separa_visitado_de_inexplorado() -> None:
+    grid = grid_for(HORIZONTAL)
+    visited, frontier = VisualNavigator.exploration_layers(grid, memory_after((900, 0)))
+    cx, cy = grid.start
+    assert visited[cy, 0] and visited[cy, cx]
+    assert not visited[cy, grid.cols - 1]
+    assert frontier.any() and not (visited & frontier).any() and not (grid.blocked & frontier).any()
+    assert np.nonzero(frontier)[1].min() > cx  # só há fronteira à frente
+
+
 def make_macro(screens: FakeScreens) -> MacroFSM:
     config = load_config()
     controller = InputController(config["controls"], dry_run=True)
@@ -182,3 +193,27 @@ def test_um_unico_phase_correlate_por_frame(monkeypatch: pytest.MonkeyPatch) -> 
         macro.micro.step(make_frame([]), HUD)
     assert macro.micro.state == MicroState.EXPLORE
     assert len(calls) == 5  # o primeiro frame não tem anterior
+
+
+def test_overlay_mostra_visitados_e_fronteira() -> None:
+    config, frame = load_config(), make_frame(HORIZONTAL)
+    odometry = VisualOdometry()
+    odometry.memory = memory_after((900, 0))
+
+    def draw(screens: FakeScreens) -> np.ndarray:
+        return annotate_frame(
+            frame, config, screens, HudReader(config["hud_rois"]),  # type: ignore[arg-type]
+            navigator=VisualNavigator(), odometry=odometry,
+        )
+
+    canvas = draw(FakeScreens())
+    blue, green, red = (int(c) for c in canvas[270, 150])  # atrás do personagem, fora do caminho e dos raios
+    assert blue > green > red
+    _, frontier = VisualNavigator.exploration_layers(grid_for(HORIZONTAL), odometry.memory)
+    greenish = (canvas[:, :, 1].astype(int) - canvas[:, :, 0] > 20) & (canvas[:, :, 1].astype(int) - canvas[:, :, 2] > 20)
+    cells = np.argwhere(frontier)
+    assert np.mean([greenish[r * 20 + 10, c * 20 + 10] for r, c in cells]) > 0.7
+    assert odometry.memory.world_x == pytest.approx(900)
+
+    draw(FakeScreens(GameScreen.TOWN))
+    assert odometry.memory.world_x == 0
