@@ -22,3 +22,16 @@ def make_frame(walls: list[Rect]) -> np.ndarray:
 
 def normalized(x: int, y: int) -> tuple[float, float]:
     return x / WIDTH, y / HEIGHT
+
+
+def make_world(size: int = 3000) -> np.ndarray:
+    """Chão com textura aleatória e fixa, maior que a tela, para simular a câmera andando."""
+    noise = np.random.default_rng(7).integers(0, 256, (size // 20, size // 20, 3), dtype=np.uint8)
+    return cv2.resize(noise, (size, size), interpolation=cv2.INTER_CUBIC)
+
+
+def camera_view(world: np.ndarray, x: int, y: int) -> np.ndarray:
+    """Recorte 1280x720 com o personagem a (x, y) do centro do mundo. Copia para permitir desenhar por cima."""
+    left = world.shape[1] // 2 + x - WIDTH // 2
+    top = world.shape[0] // 2 + y - HEIGHT // 2
+    return world[top:top + HEIGHT, left:left + WIDTH].copy()

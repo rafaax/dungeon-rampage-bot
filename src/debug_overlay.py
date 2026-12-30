@@ -21,6 +21,7 @@ from src.fsm.micro import SWITCH_CLEAR_RADIUS
 from src.vision.detector import Detection, ObjectDetector
 from src.vision.hud import HudReader
 from src.vision.navigator import NavGrid, NavPath, VisualNavigator
+from src.vision.odometry import ExplorationMemory, VisualOdometry
 from src.vision.screens import GameScreen, ScreenDetector
 
 DETECTION_COLORS: dict[str, tuple[int, int, int]] = {
@@ -28,6 +29,15 @@ DETECTION_COLORS: dict[str, tuple[int, int, int]] = {
     "loot": (0, 215, 255),
     "gate": (255, 220, 0),
 }
+
+BLOCKED_COLOR = (0, 0, 200)
+VISITED_COLOR = (200, 60, 0)
+FRONTIER_COLOR = (0, 220, 0)
+
+# Telas fora da fase, onde a Macro-FSM também zera a memória de exploração
+RUN_BOUNDARY_SCREENS = (
+    GameScreen.TOWN, GameScreen.WORLD_MAP, GameScreen.DUNGEON_CONFIRM, GameScreen.KNOCKED_OUT, GameScreen.VICTORY,
+)
 
 
 def _draw_roi(frame: np.ndarray, roi: list[float], label: str, color: tuple[int, int, int]) -> None:
@@ -37,14 +47,20 @@ def _draw_roi(frame: np.ndarray, roi: list[float], label: str, color: tuple[int,
     cv2.putText(frame, label, (x1, max(15, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
 
 
-def _draw_grid(canvas: np.ndarray, grid: NavGrid) -> None:
-    """Escurece de leve em vermelho as células bloqueadas (paredes + margem)."""
+def _draw_grid(canvas: np.ndarray, grid: NavGrid, memory: ExplorationMemory | None = None) -> None:
+    """Tinge de leve as células: bloqueadas em vermelho, visitadas em azul e fronteira em verde."""
     h, w = canvas.shape[:2]
-    blocked = cv2.resize(grid.blocked.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
-    tint = np.zeros_like(canvas)
-    tint[:] = (0, 0, 200)
+    # As cores são montadas na grade e ampliadas juntas, para custar uma única mistura por frame
+    colors = np.zeros((grid.rows, grid.cols, 3), dtype=np.uint8)
+    colors[grid.blocked] = BLOCKED_COLOR
+    if memory is not None:
+        visited, frontier = VisualNavigator.exploration_layers(grid, memory)
+        colors[visited] = VISITED_COLOR
+        colors[frontier] = FRONTIER_COLOR
+    tinted = colors.any(axis=2).astype(np.uint8)
+    tint = cv2.resize(colors, (w, h), interpolation=cv2.INTER_NEAREST)
     blended = cv2.addWeighted(canvas, 0.82, tint, 0.18, 0)
-    cv2.copyTo(blended, blocked, canvas)
+    cv2.copyTo(blended, cv2.resize(tinted, (w, h), interpolation=cv2.INTER_NEAREST), canvas)
 
 
 def _draw_path(canvas: np.ndarray, grid: NavGrid, path: NavPath, color: tuple[int, int, int]) -> None:
@@ -97,12 +113,22 @@ def annotate_frame(
     object_detector: ObjectDetector | None = None,
     navigator: VisualNavigator | None = None,
     fps: float = 0.0,
+    odometry: VisualOdometry | None = None,
 ) -> np.ndarray:
     canvas = frame.copy()
     screen = screen_detector.detect_screen(frame)
 
     # Painel de status no topo central
     status_lines = [f"SCREEN: {screen.name} | FPS: {fps:.1f}"]
+
+    memory = None
+    if odometry is not None:
+        if screen == GameScreen.IN_DUNGEON:
+            odometry.update(frame)
+            memory = odometry.memory
+            status_lines.append(f"MUNDO: ({memory.world_x:+.0f}, {memory.world_y:+.0f})")
+        elif screen in RUN_BOUNDARY_SCREENS:
+            odometry.reset()
 
     if screen in (GameScreen.IN_DUNGEON, GameScreen.KNOCKED_OUT):
         hud = hud_reader.read(frame)
@@ -143,7 +169,7 @@ def annotate_frame(
         rays = navigator.scan(mask)
         grid = navigator.build_grid(mask)
         h, w = canvas.shape[:2]
-        _draw_grid(canvas, grid)
+        _draw_grid(canvas, grid, memory)
         cx, cy = w // 2, h // 2
         max_len = int(w * 0.16)
         for ray in rays:
@@ -155,7 +181,7 @@ def annotate_frame(
 
         target = _pick_target(detections, switch, config, (w, h))
         if target is None:
-            name, path = "explore", navigator.plan_explore(grid)
+            name, path = "explore", navigator.plan_explore(grid, memory=memory)
         else:
             name, (tx, ty) = target
             clear = SWITCH_CLEAR_RADIUS if name == "switch" else 0
@@ -225,6 +251,7 @@ def run_live(
     win_name = "Dungeon Rampage Bot - Debug Overlay (Q ou ESC para sair)"
     print(f"Aguardando processo '{win_cfg.get('process_name')}'... Pressione Q ou ESC na janela de debug para sair.")
 
+    odometry = VisualOdometry()
     last_t = time.monotonic()
     fps_smooth = 0.0
     try:
@@ -242,7 +269,7 @@ def run_live(
             preview = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_LINEAR) if frame.shape[:2] != (720, 1280) else frame
             vis = annotate_frame(
                 preview, config, screen_detector, hud_reader,
-                object_detector=object_detector, navigator=navigator, fps=fps_smooth,
+                object_detector=object_detector, navigator=navigator, fps=fps_smooth, odometry=odometry,
             )
             cv2.imshow(win_name, vis)
 

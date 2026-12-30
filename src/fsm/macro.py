@@ -71,6 +71,7 @@ class MacroFSM:
     def _handle_town(self, frame: np.ndarray, region: WindowRegion) -> None:
         self.state = MacroState.TOWN
         self._outcome_recorded = False
+        self.micro.reset_run()
         self.controller.release_all()
         if not self._can_act():
             return
@@ -83,6 +84,7 @@ class MacroFSM:
     def _handle_world_map(self, region: WindowRegion) -> None:
         self.state = MacroState.SELECT_DUNGEON
         self._outcome_recorded = False
+        self.micro.reset_run()
         self.controller.release_all()
         if not self._can_act():
             return
@@ -131,6 +133,7 @@ class MacroFSM:
             logger.info("DUNGEON_CONFIRM -> iniciando dungeon solo (BATTLE)")
             self.metrics.run_started_at = time.monotonic()
             self._outcome_recorded = False
+            self.micro.reset_run()
             self.controller.click_pixel(region, battle_btn[0], battle_btn[1])
             self._set_cooldown(2.0)
 
@@ -144,6 +147,7 @@ class MacroFSM:
 
     def _handle_defeat(self, frame: np.ndarray, region: WindowRegion) -> None:
         self.state = MacroState.HANDLE_DEFEAT
+        self.micro.reset_run()
         self.controller.release_all()
 
         if not self._outcome_recorded:
@@ -179,6 +183,7 @@ class MacroFSM:
 
     def _handle_victory(self, frame: np.ndarray, region: WindowRegion) -> None:
         self.state = MacroState.HANDLE_VICTORY
+        self.micro.reset_run()
         self.controller.release_all()
 
         if not self._outcome_recorded:
