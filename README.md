@@ -16,7 +16,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `stuck.py`: detecção de travamento em paredes/obstáculos quando a câmera não se desloca.
 - `src/fsm/`:
   - `macro.py`: fluxo fora de combate (cidade, seleção de dungeon, voltar fase em caso de mortes consecutivas, avançar fase após farm).
-  - `micro.py`: fluxo em combate (atacar com `J`/`K`/`L`, recuar/curar com `1`/`2`, coletar loot, explorar e contornar obstáculos).
+  - `micro.py`: fluxo em combate (atacar com `J`/`K`/`L`, recuar/curar com `1`/`2`, coletar loot, ignorar itens que não somem ao toque, explorar e contornar obstáculos).
 - `src/input/`: envio de comandos de teclado e mouse (`pydirectinput`) com proteção de *kill switch* (`F12`).
 
 ## Pré-requisitos
