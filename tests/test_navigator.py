@@ -340,3 +340,14 @@ def test_chao_a_vista_desmente_a_parede_lembrada(nav: VisualNavigator, floor: np
     for _ in range(6):
         mask = nav.build_obstacle_mask(frame, wall_memory=odometry.walls)
     assert not mask[95:103, 142:148].any()
+
+
+def test_passagem_e_chao_mesmo_com_contornos(nav: VisualNavigator) -> None:
+    river_with_bridge = [(300, 80, 420, 640)]
+    target = normalized(150, 360)
+    frame = make_frame(river_with_bridge)
+    assert nav.plan_to(nav.build_grid(nav.build_obstacle_mask(frame)), target) is None
+    grid = nav.build_grid(nav.build_obstacle_mask(frame, passages=[(280, 300, 440, 420)]))
+    path = nav.plan_to(grid, target)
+    assert path is not None
+    assert_walkable(grid, path)

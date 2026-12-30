@@ -117,11 +117,13 @@ class VisualNavigator:
         frame: np.ndarray,
         detections: Sequence[Detection] = (),
         wall_memory: WallMemory | None = None,
+        passages: Sequence[tuple[int, int, int, int]] = (),
     ) -> np.ndarray:
         """Máscara com 255 onde há obstáculo.
 
         O personagem esconde as paredes coladas nele. Com wall_memory, que deve receber o passo do
         personagem a cada frame, elas são repostas pelo que foi visto antes de ele encostar.
+        passages são áreas (x1, y1, x2, y2) do frame que têm contornos, mas são chão, como uma ponte.
         """
         orig_h, orig_w = frame.shape[:2]
         small = cv2.resize(frame, (self.work_w, self.work_h), interpolation=cv2.INTER_AREA)
@@ -150,15 +152,15 @@ class VisualNavigator:
         pet_green = cv2.dilate(pet_green, np.ones((5, 5), dtype=np.uint8), iterations=1)
         mask[pet_green > 0] = 0
 
-        # Regiões de inimigos e loot saem do mapa de obstáculos (queremos ir até eles)
+        # Inimigos, loot e passagens saem do mapa de obstáculos (queremos ir até eles)
         sx = self.work_w / orig_w
         sy = self.work_h / orig_h
         targets = np.zeros(mask.shape, dtype=bool)
-        for det in detections:
-            x1 = max(0, int(det.x1 * sx) - 2)
-            y1 = max(0, int(det.y1 * sy) - 2)
-            x2 = min(self.work_w, int(det.x2 * sx) + 2)
-            y2 = min(self.work_h, int(det.y2 * sy) + 2)
+        for left, up, right, down in [(d.x1, d.y1, d.x2, d.y2) for d in detections] + list(passages):
+            x1 = max(0, int(left * sx) - 2)
+            y1 = max(0, int(up * sy) - 2)
+            x2 = min(self.work_w, int(right * sx) + 2)
+            y2 = min(self.work_h, int(down * sy) + 2)
             targets[y1:y2, x1:x2] = True
 
         # Apaga o próprio personagem. Com memória, troca a área inteira do corpo e do nome pelas paredes
