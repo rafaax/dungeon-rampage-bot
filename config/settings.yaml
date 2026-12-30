@@ -55,3 +55,13 @@ combat:
   loot_min_confidence: 0.62
   stuck_timeout_seconds: 0.55
   min_camera_shift: 0.35
+
+# Snapshot anotado em logs/stuck/ quando o bot fica preso, para diagnóstico
+stuck_recorder:
+  enabled: true
+  no_progress_seconds: 4.0
+  min_progress: 80 # deslocamento que conta como progresso, em pixels de uma tela 1280x720
+  unstuck_repeat_count: 2
+  unstuck_window_seconds: 8.0
+  min_interval_seconds: 10.0
+  max_files: 50
