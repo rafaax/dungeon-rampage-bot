@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import logging
 import math
 import time
@@ -9,7 +10,7 @@ from src.input.controller import InputController
 from src.vision.detector import Detection, ObjectDetector
 from src.vision.hud import HudState
 from src.vision.navigator import NavGrid, RayResult, VisualNavigator
-from src.vision.odometry import CameraShift, VisualOdometry
+from src.vision.odometry import VIEW_W, CameraShift, VisualOdometry
 from src.vision.screens import ScreenDetector
 from src.vision.stuck import StuckDetector
 
@@ -27,12 +28,36 @@ EXPLORE_DIRECTIONS: list[tuple[float, float]] = [
 ]
 
 # Tempo sem caminho até o alvo antes de desistir dele. Tolera falhas de poucos frames na máscara.
-ISOLATED_TIMEOUT_SECONDS = 1.5
+ISOLATED_TIMEOUT_SECONDS = 0.6
 # Tempo perseguindo área nova sem descobrir nenhum bloco antes de desistir do destino. Cruzar meia
 # tela até a fronteira leva cerca de 3s.
 EXPLORE_STALL_SECONDS = 5.0
 # Raio, em células da grade, dos contornos desenhados pelo próprio botão de chão
 SWITCH_CLEAR_RADIUS = 2
+
+# Loot que não some ao ser tocado (poção com a barra cheia). Distâncias na unidade do espaço global.
+LOOT_CONTACT_RADIUS = 60.0
+# Tempo entre chegar perto e concluir que o loot não some. Dá para passar por cima e o item sumir da tela.
+LOOT_CONTACT_SECONDS = 0.5
+# Tempo de perseguição sem chegar mais perto antes de desistir. Não limita a duração total porque
+# alcançar um loot na borda da tela já leva cerca de 3s.
+LOOT_STALL_SECONDS = 2.5
+LOOT_MIN_PROGRESS = 20.0
+# Distância até a última posição vista para ainda ser o mesmo loot. Menor que o raio ignorado para
+# não confundir uma moeda vizinha com a que acabou de ser coletada.
+LOOT_MATCH_RADIUS = 45.0
+IGNORED_LOOT_RADIUS = 90.0
+
+
+@dataclass
+class LootTrack:
+    """Loot já perseguido nesta fase, em coordenadas globais."""
+
+    x: float
+    y: float
+    best_distance: float = math.inf
+    stalled_seconds: float = 0.0  # só conta o tempo em COLLECT_LOOT
+    contact_at: float | None = None
 
 
 class MicroFSM:
@@ -74,6 +99,9 @@ class MicroFSM:
         self._next_attack_at: float = 0.0
         self._next_potion_at: float = 0.0
         self._ignore_loot_until: float = 0.0
+        self._loot_tracks: list[LootTrack] = []
+        self._ignored_loots: list[tuple[float, float]] = []
+        self._loot_step_at: float = 0.0
         self._ignore_far_enemies_until: float = 0.0
         self._ignore_switch_until: float = 0.0
         self._isolated_since: float | None = None
@@ -96,7 +124,6 @@ class MicroFSM:
         player_center = (w // 2, h // 2)
         attack_range_px = w * self.attack_range_ratio
         melee_stop_px = w * self.melee_stop_ratio
-        self_ignore_px = w * 0.04
 
         # Roda em todos os estados: andar em combate também muda a posição no mapa
         shift = self.odometry.update(frame)
@@ -108,13 +135,7 @@ class MicroFSM:
             and d.confidence >= self.enemy_min_confidence
             and (d.x2 - d.x1) < w * 0.35
         ]
-        # Filtra loot por confiança mínima e ignora falsos positivos colados no personagem
-        loots = [
-            d for d in detections
-            if d.label == "loot"
-            and d.confidence >= self.loot_min_confidence
-            and math.hypot(d.center[0] - player_center[0], d.center[1] - player_center[1]) > self_ignore_px
-        ]
+        loots = [d for d in detections if d.label == "loot" and d.confidence >= self.loot_min_confidence]
 
         if enemies:
             self._enemy_seen_frames += 1
@@ -125,6 +146,7 @@ class MicroFSM:
         rays = self.navigator.scan(mask)
         grid = self.navigator.build_grid(mask)
         now = time.monotonic()
+        previous_state = self.state
 
         # 1. Manobra ativa de desvio de parede (recua brevemente e segue numa nova direção livre)
         if now < self._unstuck_phase_until:
@@ -149,17 +171,27 @@ class MicroFSM:
 
         # 3. Inimigos visíveis: primeiro PERSEGUE (sem bater no ar), só ATACA dentro do alcance
         if enemies:
-            nearest = self._nearest(player_center, enemies)
+            ordered = sorted(
+                enemies,
+                key=lambda d: math.hypot(d.center[0] - player_center[0], d.center[1] - player_center[1]),
+            )
+            nearest = ordered[0]
             dx, dy, dist = self._vector_to(player_center, nearest.center)
 
             if dist > attack_range_px:
-                # Se acabou de travar tentando alcançar inimigos em outra sala, ignora-os para explorar a saída
+                # Se acabou de travar tentando alcançar inimigos em outra sala/jaula, ignora-os para explorar
                 if now < self._ignore_far_enemies_until:
                     pass
                 else:
                     self.state = MicroState.CHASE
                     self._combat_stuck_since = None
-                    (sx, sy), gave_up = self._steer_to(nearest.center, (w, h), grid, rays, now)
+                    # Prefere o inimigo mais próximo com caminho real no A* (pula bichos presos em jaulas)
+                    chosen = nearest
+                    for cand in ordered[:4]:
+                        if self.navigator.plan_to(grid, (cand.center[0] / w, cand.center[1] / h)) is not None:
+                            chosen = cand
+                            break
+                    (sx, sy), gave_up = self._steer_to(chosen.center, (w, h), grid, rays, now)
                     moving = self.controller.set_movement(sx, sy)
                     if gave_up or self._check_stuck(shift, moving, (sx, sy), perpendicular=True):
                         self._ignore_far_enemies_until = now + (8.0 if gave_up else 4.0)
@@ -212,9 +244,15 @@ class MicroFSM:
                 return
 
         # 5. Coletar loot próximo quando não há inimigos na tela (contornando muros pelo A*)
+        if previous_state in (MicroState.CHASE, MicroState.COMBAT, MicroState.RETREAT_AND_HEAL):
+            # O combate pode ter desviado o personagem antes de ele pisar no loot
+            for track in self._loot_tracks:
+                track.contact_at = None
+        loots = self._collectable_loots(loots, (w, h), now)
         if loots and now >= self._ignore_loot_until:
             self.state = MicroState.COLLECT_LOOT
             nearest_loot = self._nearest(player_center, loots)
+            self._track_loot(nearest_loot, (w, h), now, resumed=previous_state != MicroState.COLLECT_LOOT)
             (sx, sy), gave_up = self._steer_to(nearest_loot.center, (w, h), grid, rays, now)
             moving = self.controller.set_movement(sx, sy)
             if gave_up or self._check_stuck(shift, moving, (sx, sy)):
@@ -247,6 +285,61 @@ class MicroFSM:
             memory = self.odometry.memory
             count = memory.FAILURES_PER_VISIT if stalled else 1
             memory.report_failure(*self.navigator.cell_offset(grid, *path.goal), count=count)
+
+    def _collectable_loots(self, loots: list[Detection], frame_size: tuple[int, int], now: float) -> list[Detection]:
+        """Loots que ainda vale buscar. Passa a ignorar, até o fim da fase, os que não sumiram."""
+        collectable = []
+        for loot in loots:
+            x, y, distance = self._locate(loot, frame_size)
+            if any(math.dist((x, y), ignored) <= IGNORED_LOOT_RADIUS for ignored in self._ignored_loots):
+                continue
+            track = self._find_loot_track(x, y)
+            if track is None:
+                # Colado no personagem sem ter sido perseguido: falso positivo
+                if distance > VIEW_W * 0.04:
+                    collectable.append(loot)
+                continue
+            track.x, track.y = x, y  # corrige a deriva da odometria enquanto o loot está à vista
+            touched = track.contact_at is not None and now - track.contact_at >= LOOT_CONTACT_SECONDS
+            if touched or track.stalled_seconds > LOOT_STALL_SECONDS:
+                self._ignored_loots.append((x, y))
+                self._loot_tracks.remove(track)
+                logger.info("Loot em (%.0f, %.0f) não some. Ignorando até o fim da fase.", x, y)
+                continue
+            collectable.append(loot)
+        return collectable
+
+    def _track_loot(self, loot: Detection, frame_size: tuple[int, int], now: float, resumed: bool) -> None:
+        """Registra a aproximação ao loot perseguido neste frame."""
+        x, y, distance = self._locate(loot, frame_size)
+        track = self._find_loot_track(x, y)
+        if track is None:
+            track = LootTrack(x, y)
+            self._loot_tracks.append(track)
+        if distance < track.best_distance - LOOT_MIN_PROGRESS:
+            track.best_distance = distance
+            track.stalled_seconds = 0.0
+        elif not resumed:
+            # Uma pausa longa entre frames (tela de carregamento) não é tempo de perseguição
+            track.stalled_seconds += min(now - self._loot_step_at, 0.5)
+        self._loot_step_at = now
+        if track.contact_at is None and distance <= LOOT_CONTACT_RADIUS:
+            track.contact_at = now
+
+    def _find_loot_track(self, x: float, y: float) -> LootTrack | None:
+        track = min(self._loot_tracks, key=lambda t: math.dist((t.x, t.y), (x, y)), default=None)
+        if track is None or math.dist((track.x, track.y), (x, y)) > LOOT_MATCH_RADIUS:
+            return None
+        return track
+
+    def _locate(self, detection: Detection, frame_size: tuple[int, int]) -> tuple[float, float, float]:
+        """Posição global da detecção e distância até o personagem, na unidade do espaço global."""
+        w, h = frame_size
+        scale = VIEW_W / w
+        dx = (detection.center[0] - w // 2) * scale
+        dy = (detection.center[1] - h // 2) * scale
+        memory = self.odometry.memory
+        return memory.world_x + dx, memory.world_y + dy, math.hypot(dx, dy)
 
     def _exploration_stalled(self, now: float) -> bool:
         """Persegue área nova há EXPLORE_STALL_SECONDS sem descobrir nenhum bloco do mapa?"""
