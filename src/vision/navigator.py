@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from src.vision.detector import Detection
+from src.vision.odometry import VIEW_H, VIEW_W, ExplorationMemory
 
 # 8 direções unitárias (N, NE, L, SE, S, SO, O, NO)
 RAY_DIRECTIONS: list[tuple[float, float]] = [
@@ -71,6 +72,14 @@ class VisualNavigator:
     STRAIGHT_COST = 10
     DIAGONAL_EXTRA = 4
     NEAR_WALL_COST = 8
+    # Penalidade de destino já visitado na exploração. Supera a soma dos outros critérios, então uma
+    # área nova ganha mesmo no sentido oposto; entre visitadas, ganha a de menos passagens.
+    VISITED_PENALTY = 5.0
+    REVISIT_PENALTY = 1.0
+    MAX_REVISITS = 5
+    # Mantém o destino inexplorado em curso. Sem isso, dois cantos novos em lados opostos de uma porta
+    # se alternam como melhor opção a cada frame e o personagem fica indo e voltando.
+    GOAL_BONUS = 5.0
 
     def __init__(
         self,
@@ -196,11 +205,13 @@ class VisualNavigator:
         preferred: tuple[float, float] = (0.3, -0.95),
         current_heading: tuple[float, float] | None = None,
         min_distance: float = 7.0,
+        memory: ExplorationMemory | None = None,
     ) -> NavPath | None:
         """Caminho até a borda ou área aberta alcançável que melhor segue a direção de exploração.
 
         min_distance descarta destinos na área em volta do personagem, que é apagada da máscara
-        e por isso sempre parece livre.
+        e por isso sempre parece livre. Com memory, áreas ainda não visitadas têm prioridade, e o
+        destino inexplorado escolhido fica guardado nela até ser visitado.
         """
         reachable = self._reachable_from(grid.blocked, grid.start)
         ys, xs = np.nonzero(reachable)
@@ -232,8 +243,25 @@ class VisualNavigator:
             + 0.40 * border
             + 0.25 * np.minimum(grid.openness[ys, xs] / 5.0, 1.0)
         )
+        if memory is not None:
+            offset_x, offset_y = self.cell_offset(grid, xs, ys)
+            visits = memory.visits_at(offset_x, offset_y)
+            revisits = np.clip(visits - 1, 0, self.MAX_REVISITS)
+            score -= (visits > 0) * (self.VISITED_PENALTY + self.REVISIT_PENALTY * revisits)
+            if memory.goal is not None:
+                to_goal_x = memory.world_x + offset_x - memory.goal[0]
+                to_goal_y = memory.world_y + offset_y - memory.goal[1]
+                score += self.GOAL_BONUS * ((visits == 0) & (np.hypot(to_goal_x, to_goal_y) <= memory.TILE))
         best = int(np.argmax(score))
+        if memory is not None:
+            goal = (memory.world_x + float(offset_x[best]), memory.world_y + float(offset_y[best]))
+            memory.goal = goal if visits[best] == 0 else None
         return self._make_path(grid, grid.blocked, (int(xs[best]), int(ys[best])))
+
+    @staticmethod
+    def cell_offset(grid: NavGrid, x: np.ndarray | int, y: np.ndarray | int) -> tuple:
+        """Posição de uma ou mais células relativa ao personagem, na unidade do espaço global."""
+        return (x - grid.start[0]) * (VIEW_W / grid.cols), (y - grid.start[1]) * (VIEW_H / grid.rows)
 
     @staticmethod
     def _window(cx: int, cy: int, radius: int) -> tuple[slice, slice]:

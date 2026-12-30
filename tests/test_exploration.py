@@ -12,9 +12,15 @@ from src.fsm.states import MicroState
 from src.input.controller import InputController
 from src.vision.detector import Detection
 from src.vision.hud import HudReader, HudState
+from src.vision.navigator import NavGrid, NavPath, VisualNavigator
+from src.vision.odometry import ExplorationMemory
 from src.vision.screens import GameScreen
-from tests.scenes import camera_view, make_frame, make_world
+from tests.scenes import Rect, camera_view, make_frame, make_world
 
+UP, DOWN, LEFT, RIGHT = (0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)
+# Corredores com o personagem no centro da tela
+VERTICAL: list[Rect] = [(400, 80, 440, 640), (840, 80, 880, 640)]
+HORIZONTAL: list[Rect] = [(0, 160, 1280, 200), (0, 520, 1280, 560)]
 HUD = HudState(hp_ratio=1.0, mana_ratio=1.0, rampage_ratio=0.0, rampage_ready=False)
 REGION = WindowRegion(left=0, top=0, width=1280, height=720)
 
@@ -34,6 +40,79 @@ class FakeScreens:
 
     def find_template(self, frame: np.ndarray, name: str, *args: object, **kwargs: object) -> tuple | None:
         return self.templates.get(name)
+
+
+def grid_for(walls: list[Rect]) -> NavGrid:
+    nav = VisualNavigator()
+    return nav.build_grid(nav.build_obstacle_mask(make_frame(walls)))
+
+
+def leads(grid: NavGrid, path: NavPath | None, side: tuple[float, float]) -> bool:
+    """O destino fica para este lado do personagem?"""
+    assert path is not None
+    return (path.goal[0] - grid.start[0]) * side[0] + (path.goal[1] - grid.start[1]) * side[1] > 5
+
+
+def memory_after(*moves: tuple[float, float]) -> ExplorationMemory:
+    """Memória de quem andou cada trecho em passos curtos e parou no fim do último."""
+    memory = ExplorationMemory()
+    memory.move(0, 0)
+    for dx, dy in moves:
+        for _ in range(40):
+            memory.move(dx / 40, dy / 40)
+    return memory
+
+
+@pytest.mark.parametrize(
+    ("walls", "walked", "back", "ahead"),
+    [
+        (VERTICAL, (0, -900), DOWN, UP),
+        (VERTICAL, (0, 900), UP, DOWN),
+        (HORIZONTAL, (900, 0), LEFT, RIGHT),
+        (HORIZONTAL, (-900, 0), RIGHT, LEFT),
+    ],
+)
+def test_prefere_lado_inexplorado_a_sala_visitada(
+    walls: list[Rect], walked: tuple[int, int], back: tuple[float, float], ahead: tuple[float, float]
+) -> None:
+    grid, nav = grid_for(walls), VisualNavigator()
+    # Rumo e preferência apontam para trás, como acontece depois de lutar com um inimigo
+    forgetful = nav.plan_explore(grid, preferred=back, current_heading=back)
+    aware = nav.plan_explore(grid, preferred=back, current_heading=back, memory=memory_after(walked))
+    assert leads(grid, forgetful, back)
+    assert leads(grid, aware, ahead)
+
+
+def test_excesso_de_passagens_vence_a_inercia() -> None:
+    # Tudo visitado: direita percorrida duas vezes (ida e volta) e esquerda, seis
+    memory = memory_after((900, 0), (-900, 0), *[(-900, 0), (900, 0)] * 3)
+    grid = grid_for(HORIZONTAL)
+    path = VisualNavigator().plan_explore(grid, preferred=UP, current_heading=LEFT, memory=memory)
+    assert leads(grid, path, RIGHT)
+
+
+def test_mantem_o_destino_inexplorado_ate_visita_lo() -> None:
+    # Personagem em uma porta, com área nova dos dois lados
+    grid, nav, memory = grid_for(HORIZONTAL), VisualNavigator(), memory_after((0, 0))
+    assert leads(grid, nav.plan_explore(grid, preferred=UP, current_heading=LEFT, memory=memory), LEFT)
+    goal = memory.goal
+    assert goal is not None
+    # O rumo se inverte no meio do caminho, mas o destino continua o mesmo
+    memory.move(-60, 0)
+    assert leads(grid, nav.plan_explore(grid, preferred=UP, current_heading=RIGHT, memory=memory), LEFT)
+
+    while memory.world_x > goal[0]:
+        memory.move(-20, 0)
+    nav.plan_explore(grid, preferred=UP, current_heading=LEFT, memory=memory)
+    assert memory.goal != goal  # já visitado: escolhe outro
+
+
+def test_memoria_vazia_nao_altera_a_escolha() -> None:
+    grid, nav = grid_for([]), VisualNavigator()
+    plain = nav.plan_explore(grid)
+    aware = nav.plan_explore(grid, memory=ExplorationMemory())
+    assert plain is not None and aware is not None
+    assert aware.goal == plain.goal
 
 
 def make_macro(screens: FakeScreens) -> MacroFSM:
