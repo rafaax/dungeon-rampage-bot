@@ -40,6 +40,7 @@ class NavGrid:
     blocked: np.ndarray  # walls + margem do personagem
     openness: np.ndarray  # distância, em células, até a parede mais próxima
     start: Cell  # célula do personagem
+    hazard: np.ndarray | None = None  # True onde pisar é possível, mas arriscado (placas de espinhos)
 
     @property
     def cols(self) -> int:
@@ -80,6 +81,8 @@ class VisualNavigator:
     STRAIGHT_COST = 10
     DIAGONAL_EXTRA = 4
     NEAR_WALL_COST = 8
+    # Por célula de armadilha: vale um desvio longo, mas não impede a travessia quando é o único caminho
+    HAZARD_COST = 100
     # Penalidade de destino já visitado na exploração. Supera a soma dos outros critérios, então uma
     # área nova ganha mesmo no sentido oposto; entre visitadas, ganha a de menos passagens.
     VISITED_PENALTY = 5.0
@@ -226,6 +229,15 @@ class VisualNavigator:
             openness=openness,
             start=(sx, sy),
         )
+
+    @staticmethod
+    def mark_hazards(grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], frame_size: tuple[int, int]) -> None:
+        """Marca áreas (x1, y1, x2, y2) do frame que o A* só deve cruzar se não houver outro caminho."""
+        grid.hazard = np.zeros(grid.blocked.shape, dtype=bool)
+        scale_x, scale_y = grid.cols / frame_size[0], grid.rows / frame_size[1]
+        for x1, y1, x2, y2 in boxes:
+            rows = slice(int(y1 * scale_y), math.ceil(y2 * scale_y))
+            grid.hazard[rows, int(x1 * scale_x) : math.ceil(x2 * scale_x)] = True
 
     def _start_cell(self, fill: np.ndarray) -> Cell:
         """Célula do personagem, sem ficar em cima de uma parede encostada nele.
@@ -386,12 +398,14 @@ class VisualNavigator:
         return labels == labels[start[1], start[0]]
 
     def _make_path(self, grid: NavGrid, blocked: np.ndarray, goal: Cell) -> NavPath | None:
-        cells = self._astar(blocked, grid.openness, grid.start, goal)
+        cells = self._astar(blocked, grid.openness, grid.start, goal, grid.hazard)
         if cells is None:
             return None
         if len(cells) == 1:
             return NavPath(cells=cells, waypoint=goal, direction=(0.0, 0.0))
 
+        # O atalho em linha reta não pode passar por uma armadilha que o caminho contornou
+        blocked = blocked if grid.hazard is None else blocked | grid.hazard
         waypoint = cells[1]
         for cell in cells[2 : self.lookahead_cells + 1]:
             if not self._line_is_free(blocked, grid.start, cell):
@@ -426,12 +440,21 @@ class VisualNavigator:
         return True
 
     @classmethod
-    def _astar(cls, blocked: np.ndarray, openness: np.ndarray, start: Cell, goal: Cell) -> list[Cell] | None:
+    def _astar(
+        cls,
+        blocked: np.ndarray,
+        openness: np.ndarray,
+        start: Cell,
+        goal: Cell,
+        hazard: np.ndarray | None = None,
+    ) -> list[Cell] | None:
         """A* em 8 direções sem cortar quinas, com preferência por passar longe das paredes."""
         # Borda bloqueada de 1 célula dispensa checar limites; bytes são rápidos de indexar
         wall = np.pad(blocked, 1, constant_values=True).astype(np.uint8).tobytes()
         near_wall = np.pad(openness < 3.0, 1).astype(np.uint8) * cls.NEAR_WALL_COST
-        extra = near_wall.tobytes()
+        if hazard is not None:
+            near_wall = near_wall + np.pad(hazard, 1).astype(np.uint8) * np.uint8(cls.HAZARD_COST)
+        extra = near_wall.astype(np.uint8).tobytes()
         stride = blocked.shape[1] + 2
         src = (start[1] + 1) * stride + start[0] + 1
         dst = (goal[1] + 1) * stride + goal[0] + 1
