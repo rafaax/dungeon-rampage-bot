@@ -7,9 +7,10 @@ import numpy as np
 
 from src.fsm.states import MicroState
 from src.input.controller import InputController
+from src.tools.stuck_recorder import StuckRecorder, StuckSnapshot
 from src.vision.detector import Detection, ObjectDetector
 from src.vision.hud import HudState
-from src.vision.navigator import NavGrid, RayResult, VisualNavigator
+from src.vision.navigator import NavGrid, NavPath, RayResult, VisualNavigator
 from src.vision.odometry import VIEW_W, CameraShift, VisualOdometry
 from src.vision.screens import ScreenDetector
 from src.vision.stuck import StuckDetector
@@ -89,6 +90,7 @@ class MicroFSM:
             timeout_seconds=combat_cfg["stuck_timeout_seconds"],
             min_camera_shift=combat_cfg.get("min_camera_shift", 0.35),
         )
+        self.stuck_recorder = StuckRecorder(**(config.get("stuck_recorder") or {}))
 
         self.reset_run()
 
@@ -96,6 +98,7 @@ class MicroFSM:
         """Descarta o que vale só para a fase atual: mapa visitado, rumo e pausas de alvos."""
         self.odometry.reset()
         self.stuck_detector.reset()
+        self.stuck_recorder.reset()
         self.state = MicroState.EXPLORE
         self._next_attack_at: float = 0.0
         self._next_potion_at: float = 0.0
@@ -119,13 +122,10 @@ class MicroFSM:
         self._unstuck_back_until: float = 0.0
         self._unstuck_back_dir: tuple[float, float] = (-1.0, 0.0)
         self._unstuck_alt_dir: tuple[float, float] = (0.0, -1.0)
+        self._path: NavPath | None = None  # caminho A* seguido no frame atual
 
     def step(self, frame: np.ndarray, hud: HudState) -> None:
-        h, w = frame.shape[:2]
-        player_center = (w // 2, h // 2)
-        attack_range_px = w * self.attack_range_ratio
-        melee_stop_px = w * self.melee_stop_ratio
-
+        w = frame.shape[1]
         # Roda em todos os estados: andar em combate também muda a posição no mapa
         shift = self.odometry.update(frame)
 
@@ -147,6 +147,38 @@ class MicroFSM:
         rays = self.navigator.scan(mask)
         grid = self.navigator.build_grid(mask)
         now = time.monotonic()
+
+        self._path = None
+        self._act(frame, hud, shift, enemies, loots, rays, grid, now)
+        snapshot = StuckSnapshot(
+            frame=frame,
+            state=self.state,
+            hud=hud,
+            detections=detections,
+            rays=rays,
+            grid=grid,
+            path=self._path,
+            memory=self.odometry.memory,
+            direction=self.controller.direction,
+        )
+        self.stuck_recorder.observe(snapshot, now)
+
+    def _act(
+        self,
+        frame: np.ndarray,
+        hud: HudState,
+        shift: CameraShift | None,
+        enemies: list[Detection],
+        loots: list[Detection],
+        rays: list[RayResult],
+        grid: NavGrid,
+        now: float,
+    ) -> None:
+        """Escolhe o estado deste frame, por ordem de prioridade, e envia os comandos."""
+        h, w = frame.shape[:2]
+        player_center = (w // 2, h // 2)
+        attack_range_px = w * self.attack_range_ratio
+        melee_stop_px = w * self.melee_stop_ratio
         previous_state = self.state
 
         # 1. Manobra ativa de desvio de parede (recua brevemente e segue numa nova direção livre)
@@ -268,6 +300,7 @@ class MicroFSM:
         path = self.navigator.plan_explore(
             grid, preferred=pref_dir, current_heading=self._current_heading, memory=self.odometry.memory
         )
+        self._path = path
         if path is not None:
             sx, sy = path.direction
             # A inércia segue o destino, não o passo atual, para não trocar de rumo no meio da curva
@@ -376,6 +409,7 @@ class MicroFSM:
         w, h = frame_size
         dx, dy, _ = self._vector_to((w // 2, h // 2), target)
         path = self.navigator.plan_to(grid, (target[0] / w, target[1] / h), clear_radius=clear_radius)
+        self._path = path
         if path is not None:
             self._isolated_since = None
             # Já na célula do alvo: termina a aproximação em linha reta
@@ -415,6 +449,7 @@ class MicroFSM:
         self._unstuck_phase_until = now + 1.65
         self._current_heading = self._unstuck_alt_dir
         self.stuck_detector.reset()
+        self.stuck_recorder.note_unstuck(now)
         logger.info("Travamento/parede detectado! Contornando na direção (%.2f, %.2f)", *self._unstuck_alt_dir)
 
     def _check_stuck(

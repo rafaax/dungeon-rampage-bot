@@ -1,4 +1,5 @@
 import logging
+import math
 import time
 from src.capture.screen import WindowRegion
 
@@ -12,6 +13,16 @@ class InputController:
         self.controls = controls
         self.dry_run = dry_run
         self._held_keys: set[str] = set()
+
+    @property
+    def direction(self) -> tuple[float, float]:
+        """Direção unitária das teclas WASD seguradas agora, ou (0, 0) se parado."""
+        def axis(positive: str, negative: str) -> int:
+            return (self.controls[positive] in self._held_keys) - (self.controls[negative] in self._held_keys)
+
+        dx, dy = axis("move_right", "move_left"), axis("move_down", "move_up")
+        norm = math.hypot(dx, dy) or 1.0
+        return dx / norm, dy / norm
 
     def click_normalized(self, region: WindowRegion, nx: float, ny: float) -> None:
         x = int(region.left + region.width * nx)
