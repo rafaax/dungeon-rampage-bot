@@ -1,12 +1,16 @@
 import math
 import time
 
+import cv2
 import numpy as np
 import pytest
 
 from src.vision.detector import Detection
 from src.vision.navigator import RAY_DIRECTIONS, NavGrid, NavPath, VisualNavigator
-from tests.scenes import CLOSED_ROOM, L_WALL, WIDTH, Rect, make_frame, normalized
+from src.vision.odometry import VisualOdometry
+from tests.scenes import (
+    CLOSED_ROOM, L_WALL, WIDTH, Rect, camera_view, draw_player, make_floor, make_frame, make_world, normalized,
+)
 
 MAX_MS_PER_FRAME = 3.0
 
@@ -198,3 +202,84 @@ def test_deteccoes_nao_viram_obstaculo(nav: VisualNavigator) -> None:
     assert nav.plan_to(nav.build_grid(nav.build_obstacle_mask(frame)), normalized(900, 360)) is None
     grid = nav.build_grid(nav.build_obstacle_mask(frame, [enemy]))
     assert nav.plan_to(grid, normalized(900, 360)) is not None
+
+
+# Lado da parede em relação ao personagem -> (direção, alvo do outro lado)
+SIDES = {
+    "abaixo": ((0, 1), (640, 560)),
+    "acima": ((0, -1), (640, 120)),
+    "direita": ((1, 0), (1000, 360)),
+    "esquerda": ((-1, 0), (280, 360)),
+}
+THIN, SOLID = 15, 400  # o bloco maciço só tem um contorno visível: o da face encostada no personagem
+
+
+@pytest.fixture(scope="module")
+def floor() -> np.ndarray:
+    return make_floor(make_world())
+
+
+def wall_on(side: str, distance: int, thickness: int) -> Rect:
+    """Parede que cruza a tela inteira, com a face a distance pixels do personagem."""
+    (dx, dy), _ = SIDES[side]
+    near, far = sorted((distance * (dx + dy), (distance + thickness) * (dx + dy)))
+    return (640 + near, -2000, 640 + far, 3000) if dx else (-2000, 360 + near, 3000, 360 + far)
+
+
+def walk_to_wall(
+    nav: VisualNavigator, floor: np.ndarray, side: str, distance: int, thickness: int
+) -> tuple[np.ndarray, VisualOdometry]:
+    """Anda 160 px até a parede e para. Devolve o último frame e a odometria com a memória."""
+    odometry = VisualOdometry()
+    (dx, dy), _ = SIDES[side]
+    frame = floor
+    for remaining in [*range(160, 0, -8), *[0] * 10]:
+        frame = camera_view(floor, -dx * remaining, -dy * remaining)
+        x1, y1, x2, y2 = wall_on(side, distance + remaining, thickness)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (40, 40, 40), -1)
+        draw_player(frame)
+        odometry.update(frame)
+        nav.build_obstacle_mask(frame, wall_memory=odometry.walls)
+    return frame, odometry
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("distance", [35, 40])
+def test_muro_fino_ao_lado_do_personagem_bloqueia_sem_memoria(nav: VisualNavigator, side: str, distance: int) -> None:
+    # Cenário da issue #10 (muro de 15 px em y=395 e y=400), nos quatro lados
+    grid = grid_for(nav, [wall_on(side, distance, THIN)])
+    assert nav.plan_to(grid, normalized(*SIDES[side][1])) is None
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize(("distance", "thickness"), [(20, THIN), (24, SOLID), (35, SOLID), (40, SOLID)])
+def test_parede_colada_no_personagem_continua_bloqueando(
+    nav: VisualNavigator, floor: np.ndarray, side: str, distance: int, thickness: int
+) -> None:
+    target = normalized(*SIDES[side][1])
+    # Olhando só o frame atual, a parede some no buraco do personagem
+    assert nav.plan_to(grid_for(nav, [wall_on(side, distance, thickness)]), target) is not None
+
+    frame, odometry = walk_to_wall(nav, floor, side, distance, thickness)
+    grid = nav.build_grid(nav.build_obstacle_mask(frame, wall_memory=odometry.walls))
+    assert nav.plan_to(grid, target) is None
+
+
+def test_corpo_e_nome_do_personagem_nao_viram_parede(nav: VisualNavigator, floor: np.ndarray) -> None:
+    odometry = VisualOdometry()
+    for step in range(60):
+        # Sobe, desce e anda para os lados: o nome e a arma varrem todo o entorno
+        offset = 8 * (step % 15)
+        x, y = [(0, -offset), (0, offset), (offset, 0), (-offset, 0)][step // 15]
+        frame = camera_view(floor, x, y)
+        draw_player(frame)
+        odometry.update(frame)
+        mask = nav.build_obstacle_mask(frame, wall_memory=odometry.walls)
+        assert not mask[80:100, 150:170].any()
+
+
+def test_deteccao_colada_no_personagem_abre_a_parede_lembrada(nav: VisualNavigator, floor: np.ndarray) -> None:
+    frame, odometry = walk_to_wall(nav, floor, "abaixo", 20, THIN)
+    loot = Detection("loot", 0.9, 610, 370, 670, 410)
+    assert nav.build_obstacle_mask(frame, wall_memory=odometry.walls)[96:100, 154:166].any()
+    assert not nav.build_obstacle_mask(frame, [loot], wall_memory=odometry.walls)[96:100, 154:166].any()
