@@ -286,7 +286,7 @@ def test_deteccao_colada_no_personagem_abre_a_parede_lembrada(nav: VisualNavigat
 
 
 @pytest.mark.parametrize("side", SIDES)
-@pytest.mark.parametrize("distance", [8, 12, 16, 20, 24])
+@pytest.mark.parametrize("distance", [4, 8, 12, 16, 20, 24])
 def test_caminho_nao_sai_da_celula_do_personagem_pela_parede(
     nav: VisualNavigator, floor: np.ndarray, side: str, distance: int
 ) -> None:

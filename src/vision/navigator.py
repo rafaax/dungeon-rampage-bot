@@ -73,8 +73,8 @@ class VisualNavigator:
     # máscara. BODY é a área maior onde corpo, arma e nome desenham contornos que não são parede.
     PLAYER_GAP = 10
     BODY_SIDE, BODY_ABOVE, BODY_BELOW = 20, 26, 16
-    # Ponto onde o personagem está pisando, que é livre por definição
-    FOOTING = 2
+    # Ponto onde o personagem está pisando, livre por definição. Maior que isto, apagaria a parede encostada
+    FOOTING = 1
     # Custos inteiros do A*: passo reto, extra da diagonal e penalidade por raspar na parede
     STRAIGHT_COST = 10
     DIAGONAL_EXTRA = 4
