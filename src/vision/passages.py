@@ -1,4 +1,4 @@
-"""Passagens que a máscara de obstáculos confunde com parede: ponte de madeira e arco no muro.
+"""Passagens que a máscara de obstáculos confunde com parede: ponte, arco no muro e portão da coroa.
 
 As tábuas da ponte e as pedras do arco têm o mesmo contorno forte de um muro. Sem reconhecê-las, o
 outro lado fica isolado para o A* e a fase não avança.
@@ -16,9 +16,7 @@ Box = tuple[int, int, int, int]  # x1, y1, x2, y2
 
 
 class TemplateFinder(Protocol):
-    def find_template(
-        self, frame: np.ndarray, name: str, threshold: float | None = None
-    ) -> tuple[int, int, float] | None: ...
+    def find_all(self, frame: np.ndarray, name: str, threshold: float) -> list[tuple[float, float, float]]: ...
 
 
 @dataclass(frozen=True)
@@ -41,11 +39,15 @@ WOOD_BRIDGE = PassageKind("wood_bridge", 0.6, ((-110, -50, 110, 28),))
 # pelo vão, desde o chão à frente dele, e segue para a direita pela faixa escondida atrás do muro.
 STONE_ARCH = PassageKind("stone_arch", 0.7, ((-17, -49, 58, 120), (-17, -49, 190, 16)))
 
+# Portão com um martelo que balança no vão. A coroa no alto não se mexe: inteira na tela, passa de 0.80, e
+# fora dele fica em no máximo 0.41. O martelo é ignorado: o dano é aceitável e esperar não compensa.
+CROWN_GATE = PassageKind("crown_gate", 0.7, ((-82, -75, 82, 150),))
+
 
 class PassageTracker:
     """Localiza passagens e guarda a posição delas no mapa, pois o personagem as encobre ao atravessar."""
 
-    KINDS = (WOOD_BRIDGE, STONE_ARCH)
+    KINDS = (WOOD_BRIDGE, STONE_ARCH, CROWN_GATE)
     # Abaixo desta distância é a mesma passagem vista de novo, e só a posição é corrigida
     SAME_PASSAGE_RADIUS = 200
     # Cada busca custa cerca de 8 ms. Entre uma e outra, a posição no mapa basta.
@@ -86,14 +88,12 @@ class PassageTracker:
 
     def _search(self, frame: np.ndarray, memory: ExplorationMemory, kind: PassageKind) -> None:
         assert self._finder is not None
-        found = self._finder.find_template(frame, kind.template, threshold=kind.threshold)
-        if found is None:
-            return
-        h, w = frame.shape[:2]
-        x = memory.world_x + found[0] * VIEW_W / w - VIEW_W / 2
-        y = memory.world_y + found[1] * VIEW_H / h - VIEW_H / 2
+        found = [
+            (memory.world_x + x - VIEW_W / 2, memory.world_y + y - VIEW_H / 2)
+            for x, y, _ in self._finder.find_all(frame, kind.template, kind.threshold)
+        ]
         self._passages = [
             p for p in self._passages
-            if p[0] is not kind or math.dist(p[1:], (x, y)) > self.SAME_PASSAGE_RADIUS
+            if p[0] is not kind or all(math.dist(p[1:], new) > self.SAME_PASSAGE_RADIUS for new in found)
         ]
-        self._passages.append((kind, x, y))
+        self._passages += [(kind, x, y) for x, y in found]

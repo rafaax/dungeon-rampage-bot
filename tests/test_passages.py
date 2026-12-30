@@ -11,7 +11,7 @@ from src.vision.detector import Detection
 from src.vision.hud import HudState
 from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory
-from src.vision.passages import STONE_ARCH, WOOD_BRIDGE, PassageTracker
+from src.vision.passages import CROWN_GATE, STONE_ARCH, WOOD_BRIDGE, PassageTracker
 from src.vision.screens import ScreenDetector
 from tests.scenes import camera_view, draw_player, make_floor, make_world
 
@@ -26,9 +26,9 @@ class FakeFinder:
         self.found: tuple[int, int, float] | None = None
         self.calls = 0
 
-    def find_template(self, frame: np.ndarray, name: str, threshold: float | None = None):
+    def find_all(self, frame: np.ndarray, name: str, threshold: float) -> list[tuple[int, int, float]]:
         self.calls += name == WOOD_BRIDGE.template
-        return self.found if name == WOOD_BRIDGE.template else None
+        return [self.found] if self.found is not None and name == WOOD_BRIDGE.template else []
 
 
 class NoDetections:
@@ -142,3 +142,28 @@ def test_arco_leva_para_tras_do_muro(screens: ScreenDetector) -> None:
     assert path is not None
     # Entra pelo vão, e não por cima do pilar
     assert {x for x, y in path.cells if y == 12} <= {36, 37, 38, 39}
+
+
+def test_portao_da_coroa_e_atravessavel_com_o_martelo_no_vao(screens: ScreenDetector) -> None:
+    noise = make_world()
+    frame = camera_view(make_floor(noise), 0, 0)
+    walls = camera_view(noise, 0, 0)
+    crown = cv2.imread(str(TEMPLATES_DIR / "crown_gate.png"))
+    h, w = crown.shape[:2]
+    gates = [(700, 200), (700, 480)]  # dois na mesma tela, como no jogo
+    for x, y in gates:
+        for solid in (np.s_[y - 40 : y + 40], np.s_[y - 40 : y + 110, : x - 90], np.s_[y - 40 : y + 110, x + 90 :]):
+            frame[solid] = walls[solid]
+        cv2.rectangle(frame, (-10, y - 35), (1290, y + 35), (40, 40, 40), 8)  # viga de lado a lado
+        frame[y - h // 2 : y - h // 2 + h, x - w // 2 : x - w // 2 + w] = crown
+        cv2.ellipse(frame, (x + 20, y + 80), (50, 25), 20, 0, 360, (40, 40, 40), 8)  # lâmina do martelo
+
+    nav = VisualNavigator()
+    targets = [(700 / 1280, 100 / 720), (700 / 1280, 630 / 720)]
+    closed = nav.build_grid(nav.build_obstacle_mask(frame))
+    assert all(nav.plan_to(closed, target) is None for target in targets)
+
+    boxes = PassageTracker(screens).update(frame, ExplorationMemory(), search_all=True)
+    assert len(boxes) == len(gates) * len(CROWN_GATE.areas)
+    grid = nav.build_grid(nav.build_obstacle_mask(frame, passages=boxes))
+    assert all(nav.plan_to(grid, target) is not None for target in targets)
