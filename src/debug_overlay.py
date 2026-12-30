@@ -20,59 +20,17 @@ from src.config import load_config
 from src.fsm.micro import SWITCH_CLEAR_RADIUS
 from src.vision.detector import Detection, ObjectDetector
 from src.vision.hud import HudReader
-from src.vision.navigator import NavGrid, NavPath, VisualNavigator
-from src.vision.odometry import ExplorationMemory, VisualOdometry
+from src.vision.navigator import VisualNavigator
+from src.vision.odometry import VisualOdometry
+from src.vision.overlay import (
+    draw_detections, draw_direction, draw_grid, draw_path, draw_rays, draw_roi, draw_status,
+)
 from src.vision.screens import GameScreen, ScreenDetector
-
-DETECTION_COLORS: dict[str, tuple[int, int, int]] = {
-    "enemy": (0, 50, 255),
-    "loot": (0, 215, 255),
-    "gate": (255, 220, 0),
-}
-
-BLOCKED_COLOR = (0, 0, 200)
-VISITED_COLOR = (200, 60, 0)
-FRONTIER_COLOR = (0, 220, 0)
 
 # Telas fora da fase, onde a Macro-FSM também zera a memória de exploração
 RUN_BOUNDARY_SCREENS = (
     GameScreen.TOWN, GameScreen.WORLD_MAP, GameScreen.DUNGEON_CONFIRM, GameScreen.KNOCKED_OUT, GameScreen.VICTORY,
 )
-
-
-def _draw_roi(frame: np.ndarray, roi: list[float], label: str, color: tuple[int, int, int]) -> None:
-    h, w = frame.shape[:2]
-    x1, y1, x2, y2 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
-    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-    cv2.putText(frame, label, (x1, max(15, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
-
-
-def _draw_grid(canvas: np.ndarray, grid: NavGrid, memory: ExplorationMemory | None = None) -> None:
-    """Tinge de leve as células: bloqueadas em vermelho, visitadas em azul e fronteira em verde."""
-    h, w = canvas.shape[:2]
-    # As cores são montadas na grade e ampliadas juntas, para custar uma única mistura por frame
-    colors = np.zeros((grid.rows, grid.cols, 3), dtype=np.uint8)
-    colors[grid.blocked] = BLOCKED_COLOR
-    if memory is not None:
-        visited, frontier = VisualNavigator.exploration_layers(grid, memory)
-        colors[visited] = VISITED_COLOR
-        colors[frontier] = FRONTIER_COLOR
-    tinted = colors.any(axis=2).astype(np.uint8)
-    tint = cv2.resize(colors, (w, h), interpolation=cv2.INTER_NEAREST)
-    blended = cv2.addWeighted(canvas, 0.82, tint, 0.18, 0)
-    cv2.copyTo(blended, cv2.resize(tinted, (w, h), interpolation=cv2.INTER_NEAREST), canvas)
-
-
-def _draw_path(canvas: np.ndarray, grid: NavGrid, path: NavPath, color: tuple[int, int, int]) -> None:
-    h, w = canvas.shape[:2]
-
-    def to_px(cell: tuple[int, int]) -> tuple[int, int]:
-        return int((cell[0] + 0.5) * w / grid.cols), int((cell[1] + 0.5) * h / grid.rows)
-
-    points = np.array([to_px(c) for c in path.cells], dtype=np.int32)
-    cv2.polylines(canvas, [points], False, color, 3, cv2.LINE_AA)
-    cv2.circle(canvas, to_px(path.waypoint), 7, (255, 255, 255), -1)
-    cv2.circle(canvas, to_px(path.goal), 10, color, 3)
 
 
 def _pick_target(
@@ -136,26 +94,15 @@ def annotate_frame(
             f"HP: {hud.hp_ratio:.0%} | MANA: {hud.mana_ratio:.0%} | RAMPAGE: {hud.rampage_ratio:.0%}"
         )
         rois = config["hud_rois"]
-        _draw_roi(canvas, rois["hp_bar"], f"HP {hud.hp_ratio:.0%}", (0, 60, 255))
-        _draw_roi(canvas, rois["mana_bar"], f"MP {hud.mana_ratio:.0%}", (255, 80, 200))
-        _draw_roi(canvas, rois["rampage_bar"], f"RAMP {hud.rampage_ratio:.0%}", (0, 180, 255))
+        draw_roi(canvas, rois["hp_bar"], f"HP {hud.hp_ratio:.0%}", (0, 60, 255))
+        draw_roi(canvas, rois["mana_bar"], f"MP {hud.mana_ratio:.0%}", (255, 80, 200))
+        draw_roi(canvas, rois["rampage_bar"], f"RAMP {hud.rampage_ratio:.0%}", (0, 180, 255))
 
     detections = []
     if screen == GameScreen.IN_DUNGEON and object_detector is not None:
         detections = object_detector.detect(frame)
         if detections:
-            for det in detections:
-                color = DETECTION_COLORS.get(det.label, (0, 255, 100))
-                cv2.rectangle(canvas, (det.x1, det.y1), (det.x2, det.y2), color, 2)
-                cv2.putText(
-                    canvas,
-                    f"{det.label} {det.confidence:.2f}",
-                    (det.x1, max(15, det.y1 - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    color,
-                    2,
-                )
+            draw_detections(canvas, detections)
             enemies = sum(1 for d in detections if d.label == "enemy")
             loots = sum(1 for d in detections if d.label == "loot")
             status_lines.append(f"YOLO: {enemies} enemy | {loots} loot")
@@ -169,15 +116,9 @@ def annotate_frame(
         rays = navigator.scan(mask)
         grid = navigator.build_grid(mask)
         h, w = canvas.shape[:2]
-        _draw_grid(canvas, grid, memory)
+        draw_grid(canvas, grid, memory)
+        draw_rays(canvas, rays)
         cx, cy = w // 2, h // 2
-        max_len = int(w * 0.16)
-        for ray in rays:
-            length = max(18, int(ray.clearance * max_len))
-            ex = int(cx + ray.dx * length)
-            ey = int(cy + ray.dy * length)
-            color = (0, 230, 80) if ray.clearance >= 0.5 else ((0, 210, 255) if ray.clearance >= 0.28 else (0, 40, 255))
-            cv2.line(canvas, (cx, cy), (ex, ey), color, 2)
 
         target = _pick_target(detections, switch, config, (w, h))
         if target is None:
@@ -187,7 +128,7 @@ def annotate_frame(
             clear = SWITCH_CLEAR_RADIUS if name == "switch" else 0
             path = navigator.plan_to(grid, (tx / w, ty / h), clear_radius=clear)
         if path is not None:
-            _draw_path(canvas, grid, path, (255, 255, 0))
+            draw_path(canvas, grid, path)
             bx, by = path.direction
             status_lines.append(f"A*: {name} | {len(path.cells) - 1} celulas")
         else:
@@ -197,7 +138,7 @@ def annotate_frame(
             else:
                 bx, by = navigator.steer((tx - cx, ty - cy), rays)
             status_lines.append(f"A*: {name} | SEM CAMINHO (raios)")
-        cv2.arrowedLine(canvas, (cx, cy), (int(cx + bx * 95), int(cy + by * 95)), (0, 140, 255), 3, tipLength=0.25)
+        draw_direction(canvas, (bx, by))
 
     if switch is not None:
         cv2.circle(canvas, (switch[0], switch[1]), 18, (255, 0, 255), 3)
@@ -224,13 +165,7 @@ def annotate_frame(
         else:
             status_lines.append("EXIT TO TOWN: AGUARDANDO")
 
-    # Fundo escuro para leitura clara do status
-    box_h = 28 * len(status_lines) + 16
-    cv2.rectangle(canvas, (10, canvas.shape[0] - box_h - 10), (540, canvas.shape[0] - 10), (20, 20, 20), -1)
-    for idx, line in enumerate(status_lines):
-        y = canvas.shape[0] - box_h + 22 + idx * 26
-        cv2.putText(canvas, line, (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 180), 2)
-
+    draw_status(canvas, status_lines)
     return canvas
 
 
