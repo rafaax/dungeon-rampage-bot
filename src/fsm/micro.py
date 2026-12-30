@@ -146,7 +146,7 @@ class MicroFSM:
                     (sx, sy), gave_up = self._steer_to(nearest.center, (w, h), grid, rays, now)
                     moving = self.controller.set_movement(sx, sy)
                     if gave_up or self._check_stuck(frame, moving, (sx, sy), perpendicular=True):
-                        self._ignore_far_enemies_until = now + 3.5
+                        self._ignore_far_enemies_until = now + (8.0 if gave_up else 4.0)
                     return
             else:
                 # Dentro do alcance de ataque!
@@ -206,10 +206,8 @@ class MicroFSM:
                 self._ignore_loot_until = now + 3.0
             return
 
-        # 6. Exploração pelo A* com inércia de direção (evita zigue-zague/rodar no lugar)
+        # 6. Exploração pelo A* com inércia de direção (mantém o rumo escolhido até encontrar parede/alvo)
         self.state = MicroState.EXPLORE
-        if self._explore_idx > 1 and now >= self._explore_reset_at:
-            self._explore_idx = 0
         pref_dir = EXPLORE_DIRECTIONS[self._explore_idx]
         path = self.navigator.plan_explore(grid, preferred=pref_dir, current_heading=self._current_heading)
         if path is not None:
@@ -225,8 +223,7 @@ class MicroFSM:
             )
             self._current_heading = (sx, sy)
         moving = self.controller.set_movement(sx, sy)
-        if self._check_stuck(frame, moving, (sx, sy)):
-            self._explore_reset_at = now + 4.0
+        self._check_stuck(frame, moving, (sx, sy))
 
     def _steer_to(
         self,
