@@ -51,6 +51,7 @@ combat:
   melee_stop_ratio: 0.055
   attack_cooldown_seconds: 0.24
   enemy_min_confidence: 0.55
+  collect_loot: false
   loot_min_confidence: 0.62
   stuck_timeout_seconds: 0.55
   min_camera_shift: 0.35

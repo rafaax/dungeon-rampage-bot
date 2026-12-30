@@ -25,6 +25,7 @@ class Scene:
         self.frame = np.full((self.height, self.width, 3), 210, dtype=np.uint8)
         monkeypatch.setattr(micro.time, "monotonic", lambda: self.now)
         config = load_config()
+        config["combat"]["collect_loot"] = True
         self.fsm = MicroFSM(config, self, InputController(config["controls"], dry_run=True))  # type: ignore[arg-type]
         # O frame é estático: a posição vem do teste, não da câmera
         monkeypatch.setattr(self.fsm.odometry, "update", lambda frame: None)
@@ -148,3 +149,12 @@ def test_reset_run_limpa_os_ignorados(scene: Scene) -> None:
     assert scene.fsm._ignored_loots == []
     assert scene.fsm._loot_tracks == []
     assert scene.step(0) == MicroState.COLLECT_LOOT
+
+
+def test_ignora_loot_por_padrao_no_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = load_config()
+    assert config["combat"]["collect_loot"] is False
+    scene = Scene(monkeypatch)
+    scene.fsm.collect_loot = config["combat"]["collect_loot"]
+    scene.items = [("loot", 300, 0)]
+    assert scene.step(0) == MicroState.EXPLORE

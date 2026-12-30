@@ -44,6 +44,7 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
 
 def make_fsm(detections: list[Detection], switch: tuple[int, int, float] | None = None) -> MicroFSM:
     config = load_config()
+    config["combat"]["collect_loot"] = True
     controller = InputController(config["controls"], dry_run=True)
     fsm = MicroFSM(config, FakeDetector(detections), controller, FakeScreens(switch))  # type: ignore[arg-type]
     # O frame sintético é estático; o travamento real tem detector próprio
