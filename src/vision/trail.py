@@ -1,0 +1,178 @@
+"""Rastro do caminho andado e pontos inexplorados que ficaram para trás.
+
+O A* só enxerga a tela atual. Quando tudo nela já foi visitado, o rastro diz por onde voltar até o
+último lugar de onde se via área nova. Ele é transitável por definição: o personagem passou por ali.
+"""
+
+from dataclasses import dataclass
+import heapq
+import math
+
+Point = tuple[float, float]
+Tile = tuple[int, int]
+
+
+@dataclass
+class Frontier:
+    """Bloco inexplorado que pareceu alcançável a partir de um ponto do rastro."""
+
+    node: int
+    behind_hazard: bool
+    seen_at: int  # contador de frames da última vez
+    sightings: int = 1
+    streak: int = 1  # frames seguidos à vista até agora
+    misses: int = 0  # frames em que estava na tela, mas sem acesso
+    free_at: int = -1  # última vez em que foi vista com acesso sem espinhos
+
+
+class Trail:
+    NODE_SPACING = 60  # distância entre os pontos guardados, na unidade do espaço global
+    MERGE_RADIUS = 45  # passar tão perto de um ponto antigo é voltar a ele; menor que a grossura de um muro
+    ARRIVAL_RADIUS = 100
+    # Frames quase seguidos em que um bloco precisa ser visto para valer. Falhas da máscara duram poucos.
+    MIN_SIGHTINGS = 5
+    MAX_SIGHTING_GAP = 3
+    # Frames no ponto de retorno sem ver a área nova para dá-la por perdida
+    MAX_ARRIVED_FRAMES = 8
+    # Uma saída que de perto se mostra fechada é descartada. A conta não zera quando ela volta a parecer
+    # aberta de longe, senão ele iria e voltaria para sempre. A proporção protege uma saída real que o
+    # dragão ou um inimigo cobriu por instantes.
+    MIN_MISSES, MISSES_PER_SIGHTING = 8, 0.25
+    RECENT_FRAMES = 100  # além disso, pode ser vista de outra sala, onde não ter acesso é normal
+    # Quanto vale andar para não cruzar espinhos: até esta distância, prefere outra área
+    HAZARD_DETOUR = 600.0
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.nodes: list[Point] = []
+        self._links: list[set[int]] = []
+        self._current = -1
+        self._frame = 0
+        self.frontiers: dict[Tile, Frontier] = {}
+        # Para onde está voltando: ponto do rastro e se a área nova de lá fica atrás de espinhos
+        self.target: tuple[int, bool] | None = None
+        self.arrived_frames = 0  # frames no ponto de retorno sem achar a área nova
+        self.remaining = 0.0  # quanto falta andar até ele
+        self.crossing: Point | None = None  # destino além dos espinhos, enquanto os atravessa
+
+    def walk_to(self, x: float, y: float) -> None:
+        """Registra a posição do personagem. Chamado uma vez por frame."""
+        self._frame += 1
+        if self.nodes and math.dist(self.nodes[self._current], (x, y)) < self.NODE_SPACING:
+            return
+        nearest = min(range(len(self.nodes)), key=lambda i: math.dist(self.nodes[i], (x, y)), default=None)
+        if nearest is None or math.dist(self.nodes[nearest], (x, y)) > self.MERGE_RADIUS:
+            nearest = len(self.nodes)
+            self.nodes.append((x, y))
+            self._links.append(set())
+        if self._current >= 0 and nearest != self._current:
+            self._links[self._current].add(nearest)
+            self._links[nearest].add(self._current)
+        self._current = nearest
+
+    def note_frontiers(self, tiles: set[Tile], behind_hazard: bool) -> None:
+        """Anota os blocos inexplorados que estão alcançáveis agora."""
+        for tile in tiles:
+            known = self.frontiers.get(tile)
+            if known is None:
+                self.frontiers[tile] = Frontier(
+                    self._current, behind_hazard, self._frame, free_at=-1 if behind_hazard else self._frame
+                )
+                continue
+            if known.seen_at != self._frame:
+                lapsed = self._frame - known.seen_at > self.MAX_SIGHTING_GAP
+                known.sightings = 1 if lapsed and not self.is_confirmed(tile) else known.sightings + 1
+                known.streak = known.streak + 1 if self._frame - known.seen_at == 1 else 1
+                known.seen_at = self._frame
+            if not behind_hazard:
+                known.free_at = self._frame
+            # Vale o acesso atual. As placas de espinhos podem ser reconhecidas só depois de a área ser
+            # anotada, e um acesso livre que aparece depois passa a ser o preferido.
+            lost_access = behind_hazard and self._frame - known.free_at > self.MAX_SIGHTING_GAP
+            if known.behind_hazard != behind_hazard and (lost_access or not behind_hazard):
+                known.node, known.behind_hazard = self._current, behind_hazard
+
+    def find_closed(self, on_screen: set[Tile]) -> list[Tile]:
+        """Retira e devolve os blocos na tela que se mostraram inalcançáveis."""
+        closed = []
+        open_now = {tile for tile, frontier in self.frontiers.items() if frontier.seen_at == self._frame}
+        for tile in on_screen & self.frontiers.keys():
+            frontier = self.frontiers[tile]
+            # Com um vizinho acessível, a saída continua ali, só que um pouco ao lado
+            around = {(tile[0] + dx, tile[1] + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)}
+            if around & open_now or self._frame - frontier.seen_at > self.RECENT_FRAMES:
+                continue
+            frontier.misses += 1
+            if frontier.misses >= max(self.MIN_MISSES, frontier.sightings * self.MISSES_PER_SIGHTING):
+                closed.append(tile)
+                del self.frontiers[tile]
+        return closed
+
+    def is_steady(self, tile: Tile) -> bool:
+        """Está à vista sem falhas nos últimos frames? Basta para largar o que se estava fazendo."""
+        frontier = self.frontiers.get(tile)
+        return frontier is not None and frontier.streak >= self.MIN_SIGHTINGS
+
+    def is_confirmed(self, tile: Tile) -> bool:
+        frontier = self.frontiers.get(tile)
+        return frontier is not None and frontier.sightings >= self.MIN_SIGHTINGS
+
+    def forget_target(self) -> list[Tile]:
+        """Desiste do ponto de retorno: chegou lá e não havia nada novo, ou não conseguiu chegar.
+
+        Devolve os blocos que ele prometia.
+        """
+        dropped = [tile for tile, frontier in self.frontiers.items() if (frontier.node, frontier.behind_hazard) == self.target]
+        for tile in dropped:
+            del self.frontiers[tile]
+        self.target = self.crossing = None
+        return dropped
+
+    def route_back(self, attractor: Point | None = None, tile_size: float = 0.0) -> tuple[list[Point], bool] | None:
+        """Pontos do rastro até a área inexplorada mais próxima e se ela fica atrás de espinhos.
+
+        Com attractor, a distância da área até ele também pesa na escolha.
+        """
+        # Um mesmo ponto pode ter área nova livre e atrás de espinhos: são alvos distintos
+        goals = {(f.node, f.behind_hazard) for tile, f in self.frontiers.items() if self.is_confirmed(tile)}
+        if goals and self._current >= 0:
+            distance, parent = self._distances()
+            goals = {goal for goal in goals if goal[0] in distance}
+        if not goals or self._current < 0:
+            self.target = None
+            return None
+
+        # Mantém o alvo em curso para não ficar alternando entre dois de custo parecido
+        if self.target not in goals:
+            extra = dict.fromkeys(goals, 0.0)
+            if attractor is not None:
+                for goal in goals:
+                    extra[goal] = min(
+                        math.dist(((col + 0.5) * tile_size, (row + 0.5) * tile_size), attractor)
+                        for (col, row), f in self.frontiers.items()
+                        if (f.node, f.behind_hazard) == goal
+                    )
+            self.target = min(goals, key=lambda goal: distance[goal[0]] + self.HAZARD_DETOUR * goal[1] + extra[goal])
+            self.arrived_frames = 0
+        node, behind_hazard = self.target
+        self.remaining = distance[node]
+        route = [node]
+        while route[-1] != self._current:
+            route.append(parent[route[-1]])
+        return [self.nodes[n] for n in reversed(route)], behind_hazard
+
+    def _distances(self) -> tuple[dict[int, float], dict[int, int]]:
+        distance, parent = {self._current: 0.0}, {self._current: self._current}
+        heap = [(0.0, self._current)]
+        while heap:
+            base, node = heapq.heappop(heap)
+            if base > distance[node]:
+                continue
+            for other in self._links[node]:
+                cost = base + math.dist(self.nodes[node], self.nodes[other])
+                if cost < distance.get(other, math.inf):
+                    distance[other], parent[other] = cost, node
+                    heapq.heappush(heap, (cost, other))
+        return distance, parent
