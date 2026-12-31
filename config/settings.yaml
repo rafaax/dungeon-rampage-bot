@@ -20,7 +20,7 @@ controls:
   weapon_3: "l"
   potion_1: "1"
   potion_2: "2"
-  rampage: "space"
+  rampage: "b"
 
 # Regiões normalizadas [x1, y1, x2, y2] (0.0 a 1.0) relativas à janela do jogo
 hud_rois:
