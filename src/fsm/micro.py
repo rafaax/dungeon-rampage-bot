@@ -8,6 +8,7 @@ import numpy as np
 
 from src.fsm.states import MicroState
 from src.input.controller import InputController
+from src.tools.frame_collector import FrameCollector
 from src.tools.stuck_recorder import StuckRecorder, StuckSnapshot
 from src.vision.decoys import DecoyFilter
 from src.vision.detector import Detection, ObjectDetector
@@ -128,6 +129,7 @@ class MicroFSM:
             min_camera_shift=combat_cfg.get("min_camera_shift", 0.35),
         )
         self.stuck_recorder = StuckRecorder(**(config.get("stuck_recorder") or {}))
+        self.frame_collector = FrameCollector(**(config.get("frame_collector") or {}))
 
         self.reset_run()
 
@@ -141,6 +143,7 @@ class MicroFSM:
         self.decoys.reset()
         self.stuck_detector.reset()
         self.stuck_recorder.reset()
+        self.frame_collector.reset()
         self.state = MicroState.EXPLORE
         self._next_attack_at: float = 0.0
         self._next_potion_at: float = 0.0
@@ -243,7 +246,8 @@ class MicroFSM:
             memory=self.odometry.memory,
             direction=self.controller.direction,
         )
-        self.stuck_recorder.observe(snapshot, now)
+        stuck = self.stuck_recorder.observe(snapshot, now) is not None
+        self.frame_collector.observe(snapshot, now, stuck=stuck)
 
     def _act(
         self,
