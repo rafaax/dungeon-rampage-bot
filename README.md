@@ -15,6 +15,10 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `odometry.py`: posição do personagem no mapa pelo deslocamento da câmera e memória das áreas visitadas na fase.
   - `passages.py`: reconhecimento de pontes de madeira, arcos e portões da coroa, que a máscara de obstáculos confundiria com parede.
   - `spikes.py`: armadilhas de espinhos, atravessadas só com os espinhos recolhidos.
+  - `decoys.py`: descarta enfeites que o detector confunde com inimigos, como pilhas de caveiras.
+  - `fire.py`: lançadores de fogo e a faixa que o jato alcança.
+  - `exit_gate.py`: portão da caveira, a saída que conclui a fase depois do chefe.
+  - `trail.py`: rastro do caminho andado, para voltar até onde ficou área inexplorada.
   - `wall_memory.py`: memória das paredes escondidas pelo corpo do personagem, acompanhadas pelo deslocamento da câmera.
   - `overlay.py`: desenho das anotações de diagnóstico, usado pelo overlay e pelo gravador de travamentos.
   - `stuck.py`: detecção de travamento em paredes/obstáculos quando a câmera não se desloca.
@@ -60,6 +64,15 @@ o estado, o motivo, a posição estimada, a HUD, as detecções, a grade com o c
 
 Há no mínimo 10 segundos entre snapshots e só os 50 mais recentes são mantidos. Para ajustar esses valores ou
 desligar o gravador (`enabled: false`), edite a seção `stuck_recorder` em `config/settings.yaml`.
+
+## Imagens para treino
+
+Durante a execução, o bot guarda frames limpos em `dataset/raw_auto/`, sem nada desenhado por cima, a cada trecho
+andado e em todo travamento. Cada `.jpg` tem um `.json` de mesmo nome com o estado, a posição, a vida e as detecções
+do momento. Ao chegar a 1500 imagens, a coleta para. Os limites ficam na seção `frame_collector` de
+`config/settings.yaml`.
+
+As imagens mostram o nome do personagem e podem mostrar o chat e avisos de amigos: confira antes de publicá-las.
 
 ## Testes
 
