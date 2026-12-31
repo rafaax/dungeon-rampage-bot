@@ -9,6 +9,7 @@ import math
 import cv2
 import numpy as np
 
+from src.vision.trail import Trail
 from src.vision.wall_memory import WallMemory
 
 # Unidade do espaço global: pixels de um frame 1280x720, seja qual for a resolução capturada
@@ -84,10 +85,13 @@ class ExplorationMemory:
     # Travamentos perto do mesmo destino até ele valer como uma visita. Um só pode ser um esbarrão.
     FAILURES_PER_VISIT = 2
     FAILURE_RADIUS = 120
+    BUMP_REACH = 45  # distância do centro do personagem ao obstáculo em que ele bateu
+    MAX_BUMPS = 40
 
     def __init__(self) -> None:
         self._visits = np.zeros((self.TILES, self.TILES), dtype=np.uint16)
         self._failures = np.zeros_like(self._visits)
+        self.trail = Trail()
         self.reset()
 
     def reset(self) -> None:
@@ -95,15 +99,20 @@ class ExplorationMemory:
         self.world_y = 0.0
         self._visits.fill(0)
         self._failures.fill(0)
+        self.trail.reset()
         self._footprint: set[tuple[int, int]] = set()
         self._marked_at: tuple[float, float] | None = None
         self.discovered = 0  # blocos visitados pela primeira vez na fase
+        self.attractor: tuple[float, float] | None = None  # ponto do mapa de que vale se aproximar
+        self.bumps: list[tuple[float, float]] = []  # pontos do mapa em que ele bateu e não passou
+        self.goal_lost_frames = 0  # frames seguidos em que o destino abaixo não apareceu
         self.goal: tuple[float, float] | None = None  # destino inexplorado em curso, em coordenadas globais
 
     def move(self, dx: float, dy: float) -> None:
         """Desloca o personagem e marca os blocos que entraram no alcance dele."""
         self.world_x += dx
         self.world_y += dy
+        self.trail.walk_to(self.world_x, self.world_y)
         # Só remarca após andar um bloco: ruído ou combate parado não inflam a contagem
         if self._marked_at is not None and math.dist(self._marked_at, (self.world_x, self.world_y)) < self.TILE:
             return
@@ -123,6 +132,47 @@ class ExplorationMemory:
         for tile in self._tiles_around(self.world_x + offset_x, self.world_y + offset_y, self.FAILURE_RADIUS):
             self._failures[tile] += count
 
+    def approach(self, offsets_x: np.ndarray, offsets_y: np.ndarray) -> np.ndarray:
+        """Quanto cada ponto aproxima do atrator, de -1 (afasta) a 1 (vai direto). Zero sem atrator."""
+        if self.attractor is None:
+            return np.zeros(np.shape(offsets_x))
+        x, y = self.attractor[0] - self.world_x, self.attractor[1] - self.world_y
+        gained = math.hypot(x, y) - np.hypot(offsets_x - x, offsets_y - y)
+        return gained / np.maximum(np.hypot(offsets_x, offsets_y), 1.0)
+
+    def note_bump(self, direction: tuple[float, float]) -> None:
+        """Guarda o ponto logo à frente, em que o personagem ficou travado."""
+        norm = math.hypot(*direction) or 1.0
+        reach = self.BUMP_REACH / norm
+        self.bumps.append((self.world_x + direction[0] * reach, self.world_y + direction[1] * reach))
+        del self.bumps[: -self.MAX_BUMPS]
+
+    def rule_out_closed(self) -> None:
+        """Dá por exploradas as saídas que, já dentro da tela, se mostraram sem acesso."""
+        tiles = list(self.trail.frontiers)
+        if not tiles:
+            return
+        centers = (np.array(tiles) + 0.5) * self.TILE - (self.world_x, self.world_y)
+        inside = (np.abs(centers) < (VIEW_W * 0.4, VIEW_H * 0.35)).all(axis=1)
+        for col, row in self.trail.find_closed({tile for tile, visible in zip(tiles, inside) if visible}):
+            self.rule_out((col + 0.5) * self.TILE, (row + 0.5) * self.TILE)
+
+    def rule_out(self, x: float, y: float) -> None:
+        """Dá um ponto do mapa por explorado: de perto, viu-se que não dá para chegar nele."""
+        tile = self._index(math.floor(x / self.TILE), math.floor(y / self.TILE))
+        if tile is not None:
+            self._failures[tile] = max(int(self._failures[tile]), self.FAILURES_PER_VISIT)
+
+    def _index(self, col: int, row: int) -> tuple[int, int] | None:
+        half = self.TILES // 2
+        inside = 0 <= row + half < self.TILES and 0 <= col + half < self.TILES
+        return (row + half, col + half) if inside else None
+
+    def give_up_route(self) -> None:
+        """Descarta o ponto de retorno e a área que se esperava ver a partir dele."""
+        for col, row in self.trail.forget_target():
+            self.rule_out((col + 0.5) * self.TILE, (row + 0.5) * self.TILE)
+
     def visits_at(self, offsets_x: np.ndarray, offsets_y: np.ndarray) -> np.ndarray:
         """Número de visitas em cada ponto, dado em deslocamento relativo ao personagem."""
         cols = np.floor((self.world_x + offsets_x) / self.TILE).astype(np.int32) + self.TILES // 2
@@ -131,6 +181,35 @@ class ExplorationMemory:
         cols, rows = np.where(inside, cols, 0), np.where(inside, rows, 0)
         counts = self._visits[rows, cols].astype(np.int32) + self._failures[rows, cols] // self.FAILURES_PER_VISIT
         return np.where(inside, counts, 0)
+
+    def note_frontiers(self, offsets_x: np.ndarray, offsets_y: np.ndarray, behind_hazard: bool = False) -> None:
+        """Guarda no rastro os blocos inexplorados vistos nestes pontos, relativos ao personagem."""
+        self.trail.note_frontiers(set(self._tiles_of(offsets_x, offsets_y)), behind_hazard)
+
+    def confirmed_at(self, offsets_x: np.ndarray, offsets_y: np.ndarray, steady: bool) -> np.ndarray:
+        """Quais destes pontos ficam em área nova vista por frames suficientes, ou seguidos se steady."""
+        check = self.trail.is_steady if steady else self.trail.is_confirmed
+        return np.array([check(tile) for tile in self._tiles_of(offsets_x, offsets_y)], dtype=bool)
+
+    def _tiles_of(self, offsets_x: np.ndarray, offsets_y: np.ndarray) -> list[tuple[int, int]]:
+        cols = np.floor((self.world_x + offsets_x) / self.TILE).astype(int)
+        rows = np.floor((self.world_y + offsets_y) / self.TILE).astype(int)
+        return list(zip(cols.tolist(), rows.tolist()))
+
+    def route_back(self) -> tuple[list[tuple[float, float]], bool] | None:
+        """Caminho de volta até onde ainda há área nova, em pontos relativos ao personagem."""
+        frontiers = self.trail.frontiers
+        if frontiers:
+            tiles = list(frontiers)
+            centers = (np.array(tiles) + 0.5) * self.TILE - (self.world_x, self.world_y)
+            for tile, visits in zip(tiles, self.visits_at(centers[:, 0], centers[:, 1]).tolist()):
+                if visits:
+                    del frontiers[tile]
+        found = self.trail.route_back(self.attractor, self.TILE)
+        if found is None:
+            return None
+        route, behind_hazard = found
+        return [(x - self.world_x, y - self.world_y) for x, y in route], behind_hazard
 
     def _tiles_around(self, x: float, y: float, radius: int) -> set[tuple[int, int]]:
         """Blocos (linha, coluna) cujo centro está a até radius do ponto."""

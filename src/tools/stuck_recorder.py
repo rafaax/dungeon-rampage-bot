@@ -22,7 +22,7 @@ STUCK_DIR = Path(__file__).resolve().parents[2] / "logs" / "stuck"
 
 # Estados em que o personagem deveria estar mudando de posição no mapa
 WALKING_STATES = frozenset(
-    {MicroState.CHASE, MicroState.EXPLORE, MicroState.STEP_ON_SWITCH, MicroState.UNSTUCK}
+    {MicroState.CHASE, MicroState.EXPLORE, MicroState.STEP_ON_SWITCH, MicroState.UNSTUCK, MicroState.GO_TO_EXIT}
 )
 # Estados que não consultam o A*: a ausência de caminho neles não é uma falha
 PATHLESS_STATES = frozenset({MicroState.COMBAT, MicroState.RETREAT_AND_HEAL, MicroState.UNSTUCK})

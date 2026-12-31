@@ -39,19 +39,26 @@ WOOD_BRIDGE = PassageKind("wood_bridge", 0.6, ((-110, -50, 110, 28),))
 # pelo vão, desde o chão à frente dele, e segue para a direita pela faixa escondida atrás do muro.
 STONE_ARCH = PassageKind("stone_arch", 0.7, ((-17, -49, 58, 120), (-17, -49, 190, 16)))
 
+# O mesmo arco, 30% maior. Fora dele, no máximo 0.61. A saída é reta, por trás do muro.
+STONE_ARCH_LARGE = PassageKind("stone_arch_large", 0.75, ((-52, -85, 52, 120),))
 # Portão com um martelo que balança no vão. A coroa no alto não se mexe: inteira na tela, passa de 0.80, e
 # fora dele fica em no máximo 0.41. O martelo é ignorado: o dano é aceitável e esperar não compensa.
 CROWN_GATE = PassageKind("crown_gate", 0.7, ((-82, -75, 82, 150),))
+
+# Dois arcos lado a lado com um pilar no meio. Fora dele, no máximo 0.56. O medalhão do meio identifica, e
+# as áreas são os dois vãos, sem o pilar.
+DOUBLE_ARCH = PassageKind("double_arch", 0.75, ((-100, -65, -24, 130), (24, -65, 100, 130)))
 
 
 class PassageTracker:
     """Localiza passagens e guarda a posição delas no mapa, pois o personagem as encobre ao atravessar."""
 
-    KINDS = (WOOD_BRIDGE, STONE_ARCH, CROWN_GATE)
+    KINDS = (WOOD_BRIDGE, STONE_ARCH, STONE_ARCH_LARGE, CROWN_GATE, DOUBLE_ARCH)
     # Abaixo desta distância é a mesma passagem vista de novo, e só a posição é corrigida
     SAME_PASSAGE_RADIUS = 200
     # Cada busca custa cerca de 8 ms. Entre uma e outra, a posição no mapa basta.
-    SEARCH_INTERVAL_FRAMES = 5
+    SEARCH_INTERVAL_FRAMES = 10
+    SEARCH_SPACING = 2  # frames entre a busca de um tipo e a do seguinte
 
     def __init__(self, finder: TemplateFinder | None) -> None:
         self._finder = finder
@@ -70,7 +77,7 @@ class PassageTracker:
         if self._finder is None:
             return []
         for index, kind in enumerate(self.KINDS):
-            if search_all or self._frame % self.SEARCH_INTERVAL_FRAMES == index:
+            if search_all or self._frame % self.SEARCH_INTERVAL_FRAMES == index * self.SEARCH_SPACING:
                 self._search(frame, memory, kind)
         self._frame += 1
 

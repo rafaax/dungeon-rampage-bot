@@ -21,6 +21,8 @@ class MicroState(Enum):
     STEP_ON_SWITCH = auto()
     COLLECT_LOOT = auto()
     UNSTUCK = auto()
+    REST = auto()  # parado longe de perigo até recuperar parte da vida
+    GO_TO_EXIT = auto()  # indo ao portão que conclui a fase
     WAIT_SPIKES = auto()  # parado antes de uma placa, até os espinhos recolherem
 
 

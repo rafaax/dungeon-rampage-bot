@@ -20,7 +20,7 @@ controls:
   weapon_3: "l"
   potion_1: "1"
   potion_2: "2"
-  rampage: "space"
+  rampage: "b"
 
 # Regiões normalizadas [x1, y1, x2, y2] (0.0 a 1.0) relativas à janela do jogo
 hud_rois:
@@ -66,3 +66,10 @@ stuck_recorder:
   unstuck_window_seconds: 8.0
   min_interval_seconds: 10.0
   max_files: 50
+
+# Imagens limpas das partidas em dataset/raw_auto/, para treinar os modelos. Cerca de 0,5 MB cada uma.
+frame_collector:
+  enabled: true
+  interval_seconds: 5.0
+  min_distance: 200 # só guarda outra depois de andar isto, em pixels de uma tela 1280x720
+  max_files: 1500 # ao chegar aqui, para de guardar em vez de apagar as antigas

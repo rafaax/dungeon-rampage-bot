@@ -13,7 +13,7 @@ from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory
 from src.vision.passages import CROWN_GATE, STONE_ARCH, WOOD_BRIDGE, PassageTracker
 from src.vision.screens import ScreenDetector
-from tests.scenes import camera_view, draw_player, make_floor, make_world
+from tests.scenes import camera_view, draw_player, make_floor, make_masonry, make_world
 
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "assets" / "templates"
 HUD = HudState(hp_ratio=1.0, mana_ratio=1.0, rampage_ratio=0.0, rampage_ready=False)
@@ -71,7 +71,7 @@ def test_ponte_encoberta_acompanha_o_personagem() -> None:
     for _ in range(20):
         boxes = tracker.update(FRAME, memory)
     assert boxes == [(390, 340, 610, 418)]
-    assert finder.calls == 5  # a busca não roda em todo frame
+    assert finder.calls == 3  # a busca não roda em todo frame
 
     tracker.reset()
     assert tracker.update(FRAME, memory) == []
@@ -126,8 +126,9 @@ def test_arco_leva_para_tras_do_muro(screens: ScreenDetector) -> None:
     # Muro com o arco à esquerda de um pilar. O alvo fica à direita, do outro lado dos dois.
     noise = make_world()
     frame = camera_view(make_floor(noise), 0, 0)
+    masonry = camera_view(make_masonry(), 0, 0)
     for solid in (np.s_[130:250, :897], np.s_[80:, 806:897], np.s_[330:, 897:]):
-        frame[solid] = camera_view(noise, 0, 0)[solid]
+        frame[solid] = masonry[solid]
     arch = cv2.imread(str(TEMPLATES_DIR / "stone_arch.png"))
     frame[168:200, 700:794] = arch
     frame[200:250, 730:794] = 230
@@ -147,7 +148,7 @@ def test_arco_leva_para_tras_do_muro(screens: ScreenDetector) -> None:
 def test_portao_da_coroa_e_atravessavel_com_o_martelo_no_vao(screens: ScreenDetector) -> None:
     noise = make_world()
     frame = camera_view(make_floor(noise), 0, 0)
-    walls = camera_view(noise, 0, 0)
+    walls = camera_view(make_masonry(), 0, 0)
     crown = cv2.imread(str(TEMPLATES_DIR / "crown_gate.png"))
     h, w = crown.shape[:2]
     gates = [(700, 200), (700, 480)]  # dois na mesma tela, como no jogo
@@ -167,3 +168,33 @@ def test_portao_da_coroa_e_atravessavel_com_o_martelo_no_vao(screens: ScreenDete
     assert len(boxes) == len(gates) * len(CROWN_GATE.areas)
     grid = nav.build_grid(nav.build_obstacle_mask(frame, passages=boxes))
     assert all(nav.plan_to(grid, target) is not None for target in targets)
+
+
+def test_arco_grande_tem_saida_reta(screens: ScreenDetector) -> None:
+    noise = make_world()
+    frame = camera_view(make_floor(noise), 0, 0)
+    walls = camera_view(make_masonry(), 0, 0)
+    for solid in (np.s_[135:275], np.s_[135:275, :580], np.s_[135:275, 690:]):
+        frame[solid] = walls[solid]
+    cv2.rectangle(frame, (-10, 140), (1290, 270), (40, 40, 40), 8)
+    frame[215:275, 590:682] = 230
+    frame[168:215, 585:687] = cv2.imread(str(TEMPLATES_DIR / "stone_arch_large.png"))
+    nav, target = VisualNavigator(), (636 / 1280, 95 / 720)
+    assert nav.plan_to(nav.build_grid(nav.build_obstacle_mask(frame)), target) is None
+    boxes = PassageTracker(screens).update(frame, ExplorationMemory(), search_all=True)
+    assert nav.plan_to(nav.build_grid(nav.build_obstacle_mask(frame, passages=boxes)), target) is not None
+
+
+def test_arco_duplo_passa_pelos_vaos_e_nao_pelo_pilar(screens: ScreenDetector) -> None:
+    frame = camera_view(make_floor(make_world()), 0, 0)
+    walls = camera_view(make_masonry(), 0, 0)
+    for solid in (np.s_[195:270], np.s_[195:315, :505], np.s_[195:315, 585:630], np.s_[195:315, 710:]):
+        frame[solid] = walls[solid]
+    frame[214:252, 567:649] = cv2.imread(str(TEMPLATES_DIR / "double_arch.png"))
+    nav, target = VisualNavigator(), (608 / 1280, 110 / 720)
+    assert nav.plan_to(nav.build_grid(nav.build_obstacle_mask(frame)), target) is None
+    boxes = PassageTracker(screens).update(frame, ExplorationMemory(), search_all=True)
+    path = nav.plan_to(nav.build_grid(nav.build_obstacle_mask(frame, passages=boxes)), target)
+    assert path is not None
+    crossing = {x for x, y in path.cells if y == 14}
+    assert crossing and not crossing & {29, 30, 31}

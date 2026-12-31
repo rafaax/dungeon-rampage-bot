@@ -30,8 +30,8 @@ class SpikeTrap:
     y: float
     down_at: float = -math.inf  # última vez em que foi vista com os espinhos recolhidos
     down_since: float = -math.inf  # início da sequência atual de leituras com eles recolhidos
-    seen_up: bool = False
-    safe_until: float = -math.inf  # travessia já liberada até este instante
+    up_at: float = -math.inf  # última vez em que foi vista com os espinhos para cima
+    saw_it_lower: bool = False  # a sequência atual começou com os espinhos descendo à vista
     misses: int = 0
 
 
@@ -43,17 +43,23 @@ class SpikeTracker:
     HALF_W, HALF_H = 24, 20
     UP_OFFSET = 10
     FIND_THRESHOLD = 0.6
+    # Mais baixo para ler uma placa já conhecida: em fileira, os espinhos de uma cobrem a de trás
+    UP_THRESHOLD = 0.5
     # O template recolhido marca até 0.79 em uma placa com espinhos, então o limiar não basta: precisa
     # também ganhar do outro template com folga. Em prints reais a folga é de 0.3 ou mais.
     DOWN_THRESHOLD, DOWN_MARGIN = 0.80, 0.20
     # Por quanto tempo vale a última leitura quando algo encobre a placa por alguns frames
     DOWN_VALID_SECONDS = 0.3
-    # Placa que sobe e desce: só começa a atravessar logo depois de ela recolher, para ter a janela
-    # inteira. Se está recolhida há muito tempo, parou de alternar.
-    FRESH_SECONDS, SETTLED_SECONDS = 0.7, 5.0
+    # Enquanto os espinhos descem, por uns 0.2 s a placa não se parece com nenhum dos dois estados
+    LOWERING_SECONDS = 0.8
+    # Só começa a atravessar logo depois de ver a placa recolher, para ter a janela inteira. Se ela já
+    # estava recolhida quando apareceu, não se sabe quanto falta: espera o próximo ciclo ou que ela fique
+    # assim por muito tempo, sinal de que não alterna.
+    # Medido no jogo: cerca de 2 s em cada estado.
+    FRESH_SECONDS, SETTLED_SECONDS = 0.6, 3.0
     # Duração de uma travessia liberada. Durante ela o corpo encobre a placa e não dá para reler o
     # estado, mas ver os espinhos subirem cancela na hora.
-    CROSSING_SECONDS = 1.5
+    CROSSING_SECONDS = 2.0
     SEARCH_INTERVAL_FRAMES = 5
     SAME_TRAP_RADIUS = 20
     MAX_MISSES = 4
@@ -64,8 +70,9 @@ class SpikeTracker:
     MARGIN = 12
     # Distância em que ele para antes da placa, e abaixo da qual recua, para o corpo não a encobrir.
     # Subindo é maior, porque o nome flutua acima da cabeça.
-    STOP_DISTANCE, BACK_OFF_DISTANCE = 100, 65
-    STOP_DISTANCE_UP, BACK_OFF_DISTANCE_UP = 135, 100
+    # A 150 px/s, cada 15 px a mais custam 0.1 s dos 2 s que a placa fica recolhida.
+    STOP_DISTANCE, BACK_OFF_DISTANCE = 75, 45
+    STOP_DISTANCE_UP, BACK_OFF_DISTANCE_UP = 100, 75
 
     def __init__(self, matcher: TrapMatcher | None) -> None:
         self._matcher = matcher
@@ -74,6 +81,7 @@ class SpikeTracker:
     def reset(self) -> None:
         self.traps: list[SpikeTrap] = []
         self._frames_to_search = 0
+        self._crossing_until = -math.inf  # travessia já liberada até este instante
 
     def update(self, frame: np.ndarray, memory: ExplorationMemory, now: float) -> None:
         if self._matcher is None:
@@ -89,13 +97,16 @@ class SpikeTracker:
             x, y = VIEW_W / 2 + dx, VIEW_H / 2 + dy
             down = self._matcher.score_near(frame, self.DOWN, (x, y), radius=8)
             up = self._matcher.score_near(frame, self.UP, (x, y - self.UP_OFFSET), radius=8)
+            if max(down, up) >= self.UP_THRESHOLD:
+                trap.misses = 0  # continua ali, mesmo que a busca na tela inteira não a reconheça
             if down >= self.DOWN_THRESHOLD and down - up >= self.DOWN_MARGIN:
                 if now - trap.down_at > self.DOWN_VALID_SECONDS:
                     trap.down_since = now
+                    trap.saw_it_lower = now - trap.up_at <= self.LOWERING_SECONDS
                 trap.down_at = now
-            elif up >= self.FIND_THRESHOLD and up >= down:
-                trap.seen_up = True
-                trap.down_at = trap.safe_until = -math.inf
+            elif up >= self.UP_THRESHOLD and up >= down:
+                trap.up_at = now
+                trap.down_at = -math.inf
 
     def boxes(self, frame: np.ndarray, memory: ExplorationMemory, spikes: bool = False) -> list[Box]:
         """Área de cada placa neste frame. Com spikes, inclui a altura que os espinhos ocupam na tela."""
@@ -131,6 +142,11 @@ class SpikeTracker:
                     return float(distance)
         return None
 
+    def is_clear(self, memory: ExplorationMemory) -> bool:
+        """O personagem está fora de qualquer placa?"""
+        feet_x, feet_y = memory.world_x, memory.world_y + self.FEET_Y
+        return not any(self._touches(trap, feet_x, feet_y) for trap in self.traps)
+
     def too_close(self, distance: float, direction: tuple[float, float]) -> bool:
         """A placa está tão perto que o próprio corpo impede de ler o estado dela?"""
         uy = direction[1] / (math.hypot(*direction) or 1.0)
@@ -141,14 +157,16 @@ class SpikeTracker:
         return upwards if uy < -0.5 else sideways
 
     def _can_cross(self, trap: SpikeTrap, now: float) -> bool:
-        if now <= trap.safe_until:
-            return True
+        if now <= self._crossing_until:
+            # Já começou: parar no meio é o pior lugar. Só uma placa vista subindo à frente o detém, e não uma
+            # encoberta pelo corpo ou recém-reconhecida.
+            return now - trap.up_at > self.DOWN_VALID_SECONDS
         if now - trap.down_at > self.DOWN_VALID_SECONDS:
             return False
         down_for = now - trap.down_since
-        if trap.seen_up and self.FRESH_SECONDS < down_for < self.SETTLED_SECONDS:
+        if down_for < self.SETTLED_SECONDS and not (trap.saw_it_lower and down_for <= self.FRESH_SECONDS):
             return False
-        trap.safe_until = now + self.CROSSING_SECONDS
+        self._crossing_until = now + self.CROSSING_SECONDS
         return True
 
     def _touches(self, trap: SpikeTrap, x: float, y: float) -> bool:
@@ -159,6 +177,7 @@ class SpikeTracker:
         found = [(x, y, s) for x, y, s in self._matcher.find_all(frame, self.DOWN, self.FIND_THRESHOLD)]
         found += [(x, y + self.UP_OFFSET, s) for x, y, s in self._matcher.find_all(frame, self.UP, self.FIND_THRESHOLD)]
         seen: set[int] = set()
+        corrections: list[tuple[float, float]] = []
         for x, y, _ in sorted(found, key=lambda match: -match[2]):
             world = (memory.world_x + x - VIEW_W / 2, memory.world_y + y - VIEW_H / 2)
             trap = min(self.traps, key=lambda t: math.dist((t.x, t.y), world), default=None)
@@ -166,9 +185,17 @@ class SpikeTracker:
                 trap = SpikeTrap(*world)
                 self.traps.append(trap)
             elif id(trap) not in seen:
+                corrections.append((world[0] - trap.x, world[1] - trap.y))
                 trap.x, trap.y = world  # corrige a deriva da odometria
             trap.misses = 0
             seen.add(id(trap))
+
+        # A deriva é da câmera, então vale também para as placas que o corpo encobre agora
+        if corrections:
+            shift_x, shift_y = np.median(np.array(corrections), axis=0)
+            for trap in self.traps:
+                if id(trap) not in seen:
+                    trap.x, trap.y = trap.x + float(shift_x), trap.y + float(shift_y)
 
         # Placa que deveria estar à vista e não está era engano ou ficou no lugar errado
         for trap in self.traps:

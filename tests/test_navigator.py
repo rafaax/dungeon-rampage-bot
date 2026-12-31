@@ -115,7 +115,7 @@ def test_loot_encostado_na_parede_e_alcancavel(nav: VisualNavigator) -> None:
 def test_contornos_do_botao_de_chao_nao_o_isolam() -> None:
     nav = VisualNavigator(min_obstacle_area=0)
     grid = grid_for(nav, [(880, 340, 920, 380)])
-    assert nav.plan_to(grid, normalized(900, 360)) is None
+    assert grid.walls[16:20, 43:47].any()
     assert nav.plan_to(grid, normalized(900, 360), clear_radius=2) is not None
 
 
@@ -197,8 +197,8 @@ def test_planejamento_abaixo_de_3ms(nav: VisualNavigator, walls: list[Rect], tar
 
 
 def test_deteccoes_nao_viram_obstaculo(nav: VisualNavigator) -> None:
-    frame = make_frame([(860, 300, 940, 420)])
-    enemy = Detection("enemy", 0.9, 855, 295, 945, 425)
+    frame = make_frame([(800, 260, 1000, 460)])
+    enemy = Detection("enemy", 0.9, 795, 255, 1005, 465)
     assert nav.plan_to(nav.build_grid(nav.build_obstacle_mask(frame)), normalized(900, 360)) is None
     grid = nav.build_grid(nav.build_obstacle_mask(frame, [enemy]))
     assert nav.plan_to(grid, normalized(900, 360)) is not None
@@ -351,3 +351,54 @@ def test_passagem_e_chao_mesmo_com_contornos(nav: VisualNavigator) -> None:
     path = nav.plan_to(grid, target)
     assert path is not None
     assert_walkable(grid, path)
+
+
+def test_enfeite_no_chao_nao_fecha_o_corredor(nav: VisualNavigator) -> None:
+    # Rachadura solta que ocupa o vão inteiro entre os muros, com a margem
+    walls: list[Rect] = [(0, 240, 1280, 280), (0, 440, 1280, 480)]
+    frame = make_frame(walls)
+    for y in range(310, 401, 20):
+        cv2.line(frame, (860, y), (940, y + 10), (60, 60, 60), 6)
+    cv2.line(frame, (900, 310), (890, 405), (60, 60, 60), 6)
+    grid = nav.build_grid(nav.build_obstacle_mask(frame))
+    assert grid.loose is not None and grid.loose[15:21, 43:47].any()
+    path = nav.plan_to(grid, normalized(1200, 360))
+    assert path is not None
+    solid = nav.build_grid(nav.build_obstacle_mask(make_frame([*walls, (880, 240, 920, 480)])))
+    assert nav.plan_to(solid, normalized(1200, 360)) is None  # um muro de verdade continua fechando
+
+
+def test_dragao_nao_vira_parede_com_o_dorso_marrom(nav: VisualNavigator) -> None:
+    frame = make_frame([])
+    cv2.ellipse(frame, (860, 360), (90, 35), 15, 0, 360, (0, 220, 0), -1)
+    cv2.ellipse(frame, (860, 355), (50, 14), 15, 0, 360, (20, 40, 80), -1)
+    cv2.ellipse(frame, (860, 360), (90, 35), 15, 0, 360, (20, 20, 20), 4)
+    assert not nav.build_grid(nav.build_obstacle_mask(frame)).walls[4:32].any()
+
+
+def test_floresta_verde_nao_e_apagada_como_dragao(nav: VisualNavigator) -> None:
+    frame = make_frame([])
+    for x in range(700, 1280, 60):
+        cv2.ellipse(frame, (x, 360), (40, 250), 0, 0, 360, (0, 220, 0), -1)
+        cv2.ellipse(frame, (x, 360), (40, 250), 0, 0, 360, (20, 20, 20), 8)
+    hsv = cv2.cvtColor(cv2.resize(frame, (320, 180)), cv2.COLOR_BGR2HSV)
+    assert not nav._pet_area(hsv).any()
+
+
+def test_ate_o_inimigo_passa_pelo_ponto_mais_fraco_e_aprende_com_a_batida(nav: VisualNavigator) -> None:
+    # Muro grosso de tijolos com um trecho em que só há um contorno fino
+    walls: list[Rect] = [(800, y, 960, y + 14) for y in range(0, 720, 22)]
+    frame = make_frame(walls)
+    frame[300:420, 790:970] = 210
+    cv2.line(frame, (880, 280), (880, 440), (40, 40, 40), 5)
+    grid = nav.build_grid(nav.build_obstacle_mask(frame))
+    target = normalized(1100, 360)
+    assert nav.plan_to(grid, target) is None
+
+    path = nav.plan_through(grid, target)
+    assert path is not None
+    assert all(300 / 20 <= y < 420 / 20 for x, y in path.cells if 800 / 20 <= x < 960 / 20)
+
+    # Bateu ali e não passou: o resto do muro é grosso demais para tentar
+    nav.mark_bumps(grid, [(240.0, y) for y in range(-60, 61, 30)])
+    assert nav.plan_through(grid, target) is None

@@ -112,3 +112,16 @@ def test_custo_por_frame_abaixo_de_1ms(memory: WallMemory) -> None:
         memory.walls()
         samples.append((time.perf_counter() - begin) * 1000)
     assert float(np.median(samples)) < 1.0
+
+
+def test_distingue_o_que_nunca_foi_visto() -> None:
+    memory = WallMemory((1280, 720))
+    body = VISIBLE.copy()
+    body[80:100, 150:170] = True
+    memory.observe(EMPTY, body, body)
+    assert np.array_equal(memory.unseen(), body)
+    # Ao andar, o trecho encoberto no início aparece e o que o corpo passa a encobrir já é conhecido
+    for _ in range(30):
+        memory.move(4, 0)
+        memory.observe(EMPTY, body, body)
+    assert not memory.unseen().any()
