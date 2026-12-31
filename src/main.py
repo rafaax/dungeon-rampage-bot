@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from pynput import keyboard
 
+from src.capture.chooser import WindowSelectionCancelled
 from src.capture.screen import ScreenCapture
 from src.config import load_config
 from src.fsm.macro import MacroFSM
@@ -46,6 +47,11 @@ def main() -> None:
         action="store_true",
         help="Executa apenas a Macro-FSM (menus, seleção/regressão de dungeon, derrota/vitória), sem combate.",
     )
+    parser.add_argument(
+        "--choose-window",
+        action="store_true",
+        help="Lista todas as janelas abertas para escolher a do jogo, sem depender do nome do .exe.",
+    )
     args = parser.parse_args()
 
     config = load_config()
@@ -55,12 +61,11 @@ def main() -> None:
     kill_key = config["loop"]["kill_switch_key"]
     listener = _start_kill_switch(stop_event, kill_key)
 
-    win_cfg = config["window"]
-    capture = ScreenCapture(
-        window_title=win_cfg["title"],
-        process_name=win_cfg.get("process_name"),
-        backend=win_cfg.get("capture_backend", "dxcam"),
+    capture = ScreenCapture.from_config(
+        config["window"],
         target_fps=config["loop"]["target_fps"],
+        choose_from_all=args.choose_window,
+        stop_event=stop_event,
     )
     screen_detector = ScreenDetector(root / "assets" / "templates")
     hud_reader = HudReader(config["hud_rois"])
@@ -89,12 +94,15 @@ def main() -> None:
                 else:
                     controller.release_all()
             else:
-                logger.debug("Aguardando processo '%s'...", win_cfg.get("process_name"))
-                time.sleep(0.5)
+                # Jogo fechado ou minimizado: solta as teclas antes de procurar a janela de novo
+                controller.release_all()
+                stop_event.wait(0.5)
 
             elapsed = time.monotonic() - tick_start
             if elapsed < frame_interval:
                 time.sleep(frame_interval - elapsed)
+    except WindowSelectionCancelled as exc:
+        logger.warning("%s", exc)
     finally:
         controller.release_all()
         capture.close()

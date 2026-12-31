@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 from pynput import keyboard
 
+from src.capture.chooser import WindowSelectionCancelled
 from src.capture.screen import ScreenCapture
 from src.config import load_config
 from src.vision.screens import GameScreen, ScreenDetector
@@ -54,6 +55,11 @@ def main() -> None:
     parser.add_argument("--max-frames", type=int, default=200, help="Limite de imagens salvas (padrão: 200).")
     parser.add_argument("--min-diff", type=float, default=2.5, help="Diferença mínima entre frames para evitar duplicatas.")
     parser.add_argument("--output", type=Path, default=None, help="Pasta de destino (padrão: dataset/raw).")
+    parser.add_argument(
+        "--choose-window",
+        action="store_true",
+        help="Lista todas as janelas abertas para escolher a do jogo, sem depender do nome do .exe.",
+    )
     args = parser.parse_args()
 
     config = load_config()
@@ -65,12 +71,11 @@ def main() -> None:
     kill_key = config["loop"]["kill_switch_key"]
     listener = _start_kill_switch(stop_event, kill_key)
 
-    win_cfg = config["window"]
-    capture = ScreenCapture(
-        window_title=win_cfg["title"],
-        process_name=win_cfg.get("process_name"),
-        backend=win_cfg.get("capture_backend", "dxcam"),
+    capture = ScreenCapture.from_config(
+        config["window"],
         target_fps=15,
+        choose_from_all=args.choose_window,
+        stop_event=stop_event,
     )
     screen_detector = ScreenDetector(root / "assets" / "templates")
 
@@ -115,6 +120,8 @@ def main() -> None:
             prev_small = curr_small
             last_save_at = now
             logger.info("Salvo [%d/%d]: %s", saved, args.max_frames, out_path.name)
+    except WindowSelectionCancelled as exc:
+        logger.warning("%s", exc)
     finally:
         capture.close()
         listener.stop()
