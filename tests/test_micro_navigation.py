@@ -88,7 +88,6 @@ def test_contorna_muro_em_vez_de_andar_contra_ele(
 @pytest.mark.parametrize(
     ("detections", "switch", "state"),
     [
-        ([box("enemy", 1100, 360)], None, MicroState.CHASE),
         ([box("loot", 1100, 360)], None, MicroState.COLLECT_LOOT),
         ([], (1100, 360, 0.9), MicroState.STEP_ON_SWITCH),
     ],
@@ -130,7 +129,23 @@ def test_nao_planeja_atraves_da_parede_em_que_encostou(clock: Clock) -> None:
         draw_player(frame)
         fsm.step(frame, HUD)
 
-    fsm.detector.detections = [box("enemy", 640, 560)]  # type: ignore[attr-defined]
+    fsm.detector.detections = [box("loot", 640, 560)]  # type: ignore[attr-defined]
     fsm.step(frame, HUD)
-    assert fsm.state == MicroState.CHASE
+    assert fsm.state == MicroState.COLLECT_LOOT
     assert fsm._path is None
+
+
+def test_larga_o_inimigo_depois_de_bater_tres_vezes(clock: Clock) -> None:
+    fsm = make_fsm([box("enemy", 1100, 360)])
+    fsm.stuck_detector.update = lambda shift, moving: moving  # type: ignore[method-assign]
+    frame = make_frame(CLOSED_ROOM)
+    bumps = 0
+    for _ in range(400):
+        clock.now += 0.05
+        fsm.step(frame, HUD)
+        bumps = max(bumps, len(fsm.odometry.memory.bumps))
+        if fsm.state == MicroState.EXPLORE:
+            break
+    assert fsm.state == MicroState.EXPLORE
+    # Ao voltar a explorar, a própria exploração já registra uma batida
+    assert bumps in (micro.MAX_CHASE_BUMPS, micro.MAX_CHASE_BUMPS + 1)

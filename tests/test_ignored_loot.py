@@ -31,12 +31,13 @@ class Scene:
         monkeypatch.setattr(self.fsm.odometry, "update", lambda frame: None)
 
     def detect(self, frame: np.ndarray) -> list[Detection]:
-        memory, scale = self.fsm.odometry.memory, self.width / 1280
+        height, width = frame.shape[:2]  # o bot pode ter reduzido a tela antes de detectar
+        memory, scale = self.fsm.odometry.memory, width / 1280
         found = []
         for label, x, y in self.items:
-            cx = int(self.width / 2 + (x - memory.world_x) * scale)
-            cy = int(self.height / 2 + (y - memory.world_y) * scale)
-            if 0 <= cx < self.width and 0 <= cy < self.height:
+            cx = int(width / 2 + (x - memory.world_x) * scale)
+            cy = int(height / 2 + (y - memory.world_y) * scale)
+            if 0 <= cx < width and 0 <= cy < height:
                 found.append(Detection(label, 0.9, cx - 20, cy - 20, cx + 20, cy + 20))
         return found
 

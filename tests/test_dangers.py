@@ -1,4 +1,4 @@
-"""Fogo e enfeites confundidos com inimigos."""
+"""Fogo, enfeites confundidos com inimigos e descanso com pouca vida."""
 
 from pathlib import Path
 
@@ -6,9 +6,15 @@ import cv2
 import numpy as np
 import pytest
 
+from src.config import load_config
+from src.fsm import micro
+from src.fsm.micro import MicroFSM
+from src.fsm.states import MicroState
+from src.input.controller import InputController
 from src.vision.decoys import DecoyFilter
 from src.vision.detector import Detection
 from src.vision.fire import FireTracker
+from src.vision.hud import HudState
 from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory
 from src.vision.screens import ScreenDetector
@@ -91,3 +97,60 @@ def test_inimigo_de_verdade_continua_valendo() -> None:
 def test_o_proprio_personagem_nao_e_inimigo() -> None:
     assert not DecoyFilter().keep_enemies([enemy(630, 350, 0.6)], SIZE, ExplorationMemory(), 100.0)
     assert DecoyFilter().keep_enemies([enemy(630, 350, 0.85)], SIZE, ExplorationMemory(), 100.0)
+
+
+class Rig:
+    """MicroFSM com relógio e vida controlados."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, screens: ScreenDetector | None = None) -> None:
+        self.now = 100.0
+        monkeypatch.setattr(micro.time, "monotonic", lambda: self.now)
+        self.detections: list[Detection] = []
+        config = load_config()
+        config["stuck_recorder"] = config["frame_collector"] = {"enabled": False}
+        controller = InputController(config["controls"], dry_run=True)
+        self.fsm = MicroFSM(config, self, controller, screens)  # type: ignore[arg-type]
+        self.fsm.stuck_detector.update = lambda shift, moving: False  # type: ignore[method-assign]
+
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        return self.detections
+
+    def run(self, seconds: float, hp: float, frame: np.ndarray | None = None) -> MicroState:
+        for _ in range(int(seconds / 0.05)):
+            self.now += 0.05
+            self.fsm.step(make_frame([]) if frame is None else frame, HudState(hp, 1.0, 0.0, False))
+        return self.fsm.state
+
+
+def test_descansa_com_pouca_vida_ate_se_recuperar(monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = Rig(monkeypatch)
+    assert rig.run(0.5, hp=0.9) == MicroState.EXPLORE
+    assert rig.run(1.0, hp=0.2) == MicroState.REST
+    assert not rig.fsm.controller._held_keys
+    assert rig.run(1.0, hp=0.5) == MicroState.REST
+    assert rig.run(0.2, hp=micro.REST_UNTIL) == MicroState.EXPLORE
+
+
+def test_inimigo_ou_dano_interrompe_o_descanso(monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = Rig(monkeypatch)
+    assert rig.run(1.0, hp=0.3) == MicroState.REST
+    assert rig.run(1.0, hp=0.2) == MicroState.EXPLORE  # algo o acertou: aquele lugar não é seguro
+    rig = Rig(monkeypatch)
+    assert rig.run(1.0, hp=0.3) == MicroState.REST
+    rig.detections = [enemy(900, 360, 0.9)]
+    assert rig.run(0.2, hp=0.3) == MicroState.RETREAT_AND_HEAL
+
+
+def test_descanso_tem_limite_por_causa_do_kick(monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = Rig(monkeypatch)
+    assert rig.run(1.0, hp=0.2) == MicroState.REST
+    rig.now += micro.REST_MAX_SECONDS
+    assert rig.run(0.2, hp=0.2) == MicroState.EXPLORE
+
+
+def test_nao_descansa_na_faixa_de_fogo(monkeypatch: pytest.MonkeyPatch, screens: ScreenDetector) -> None:
+    rig = Rig(monkeypatch, screens)
+    frame = make_frame([])
+    paste(frame, "fire_down", 640, 200)
+    rig.run(1.0, hp=0.9, frame=frame)
+    assert rig.run(1.0, hp=0.2, frame=frame) != MicroState.REST
