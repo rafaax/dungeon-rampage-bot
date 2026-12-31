@@ -65,7 +65,7 @@ def main() -> None:
     screen_detector = ScreenDetector(root / "assets" / "templates")
     hud_reader = HudReader(config["hud_rois"])
     object_detector = ObjectDetector(root / "models" / "best.pt")
-    controller = InputController(config["controls"], dry_run=args.dry_run)
+    controller = InputController(config["controls"], dry_run=args.dry_run, window=capture, stop_event=stop_event)
     macro_fsm = MacroFSM(
         config,
         screen_detector,
