@@ -216,12 +216,13 @@ class MacroFSM:
             self.controller.press("esc")
             self._set_cooldown(1.5)
         else:
-            if self.metrics.dungeon_index < len(self.dungeon_nodes) - 1:
-                self.metrics.dungeon_index += 1
+            next_index = min(self.metrics.dungeon_index + 1, len(self.dungeon_nodes) - 1)
             logger.info(
                 "VICTORY -> clicando em NEXT para avançar para dungeon [%d]: %s",
-                self.metrics.dungeon_index,
-                self.dungeon_nodes[self.metrics.dungeon_index]["name"],
+                next_index,
+                self.dungeon_nodes[next_index]["name"],
             )
-            self.controller.click_pixel(region, continue_btn[0], continue_btn[1])
+            # Clique recusado é repetido depois: avançar o índice aqui pularia uma fase
+            if self.controller.click_pixel(region, continue_btn[0], continue_btn[1]):
+                self.metrics.dungeon_index = next_index
             self._set_cooldown(2.0)

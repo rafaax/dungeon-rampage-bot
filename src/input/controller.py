@@ -1,17 +1,37 @@
 import logging
 import math
+import threading
 import time
-from src.capture.screen import WindowRegion
+from typing import Optional, Protocol
+
+from src.capture.windows import WindowRegion
+from src.input import mouse
 
 logger = logging.getLogger(__name__)
 
+_HOVER_SECONDS = 0.1
+
+
+class ClickGuard(Protocol):
+    """Quem conhece a janela do jogo e diz se um clique cairia nela."""
+
+    def click_blocker(self, region: WindowRegion, x: int, y: int) -> Optional[str]: ...
+
 
 class InputController:
-    """Envia comandos de teclado e mouse para o jogo usando pydirectinput."""
+    """Envia comandos de teclado e mouse para o jogo."""
 
-    def __init__(self, controls: dict[str, str], dry_run: bool = False) -> None:
+    def __init__(
+        self,
+        controls: dict[str, str],
+        dry_run: bool = False,
+        window: Optional[ClickGuard] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
         self.controls = controls
         self.dry_run = dry_run
+        self._window = window
+        self._stop_event = stop_event or threading.Event()
         self._held_keys: set[str] = set()
 
     @property
@@ -24,25 +44,37 @@ class InputController:
         norm = math.hypot(dx, dy) or 1.0
         return dx / norm, dy / norm
 
-    def click_normalized(self, region: WindowRegion, nx: float, ny: float) -> None:
-        x = int(region.left + region.width * nx)
-        y = int(region.top + region.height * ny)
+    def click_normalized(self, region: WindowRegion, nx: float, ny: float) -> bool:
+        return self.click_pixel(region, int(region.width * nx), int(region.height * ny))
+
+    def click_pixel(self, region: WindowRegion, px: int, py: int) -> bool:
+        """Clica em um ponto da área do jogo. Devolve False se o clique não foi enviado."""
+        x, y = region.left + px, region.top + py
+        blocker = self._click_blocker(region, x, y)
         if self.dry_run:
-            logger.info("[DRY-RUN] click_normalized (%d, %d)", x, y)
-            return
-        import pydirectinput
+            logger.info("[DRY-RUN] clique em (%d, %d)%s", x, y, f" seria recusado: {blocker}" if blocker else "")
+            return True
+        if blocker is None:
+            import pydirectinput
 
-        pydirectinput.click(x=x, y=y)
+            pydirectinput.failSafeCheck()
+            mouse.move_to(x, y)
+            # O jogo precisa de um instante com o cursor sobre o botão; o foco pode mudar nesse meio-tempo
+            if self._stop_event.wait(_HOVER_SECONDS):
+                return False
+            blocker = self._click_blocker(region, x, y)
+        if blocker is not None:
+            logger.warning("Clique em (%d, %d) cancelado: %s.", x, y, blocker)
+            return False
+        if not mouse.click_at(x, y):
+            logger.warning("O Windows recusou o clique em (%d, %d).", x, y)
+            return False
+        return True
 
-    def click_pixel(self, region: WindowRegion, px: int, py: int) -> None:
-        x = region.left + px
-        y = region.top + py
-        if self.dry_run:
-            logger.info("[DRY-RUN] click_pixel (%d, %d)", x, y)
-            return
-        import pydirectinput
-
-        pydirectinput.click(x=x, y=y)
+    def _click_blocker(self, region: WindowRegion, x: int, y: int) -> Optional[str]:
+        if self._window is None:
+            return "nenhuma janela do jogo para conferir"
+        return self._window.click_blocker(region, x, y)
 
     def press(self, key_name: str, duration: float = 0.05) -> None:
         key = self.controls.get(key_name, key_name)

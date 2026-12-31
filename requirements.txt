@@ -1,7 +1,6 @@
 # Captura de tela e janela
 mss>=9.0.1
 dxcam>=0.0.5
-pygetwindow>=0.0.9
 
 # Visão computacional
 opencv-python>=4.10.0

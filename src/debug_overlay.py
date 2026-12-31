@@ -15,6 +15,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from src.capture.chooser import WindowSelectionCancelled
 from src.capture.screen import ScreenCapture
 from src.config import load_config
 from src.fsm.micro import SWITCH_CLEAR_RADIUS
@@ -188,14 +189,10 @@ def run_live(
     hud_reader: HudReader,
     object_detector: ObjectDetector | None = None,
     navigator: VisualNavigator | None = None,
+    choose_from_all: bool = False,
 ) -> None:
     win_cfg = config["window"]
-    capture = ScreenCapture(
-        window_title=win_cfg["title"],
-        process_name=win_cfg.get("process_name"),
-        backend=win_cfg.get("capture_backend", "dxcam"),
-        target_fps=60,
-    )
+    capture = ScreenCapture.from_config(win_cfg, target_fps=60, choose_from_all=choose_from_all)
     win_name = "Dungeon Rampage Bot - Debug Overlay (Q ou ESC para sair)"
     print(f"Aguardando processo '{win_cfg.get('process_name')}'... Pressione Q ou ESC na janela de debug para sair.")
 
@@ -224,6 +221,8 @@ def run_live(
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
+    except WindowSelectionCancelled as exc:
+        print(exc)
     finally:
         capture.close()
         cv2.destroyAllWindows()
@@ -254,6 +253,11 @@ def run_offline(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Debug visual de visão computacional (somente leitura).")
     parser.add_argument("--image", type=Path, help="Testa uma imagem estática em vez de capturar o jogo ao vivo.")
+    parser.add_argument(
+        "--choose-window",
+        action="store_true",
+        help="Lista todas as janelas abertas para escolher a do jogo, sem depender do nome do .exe.",
+    )
     args = parser.parse_args()
 
     config = load_config()
@@ -266,7 +270,10 @@ def main() -> None:
     if args.image:
         run_offline(args.image, config, screen_detector, hud_reader, object_detector=object_detector, navigator=navigator)
     else:
-        run_live(config, screen_detector, hud_reader, object_detector=object_detector, navigator=navigator)
+        run_live(
+            config, screen_detector, hud_reader,
+            object_detector=object_detector, navigator=navigator, choose_from_all=args.choose_window,
+        )
 
 
 if __name__ == "__main__":

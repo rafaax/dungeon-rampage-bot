@@ -6,7 +6,10 @@ Bot externo baseado em visão computacional e Máquina de Estados Hierárquica (
 
 O bot opera em um loop contínuo dividido em quatro módulos:
 
-- `src/capture/`: captura de tela em alta taxa de quadros (`dxcam` / `mss`) e rastreamento da janela do jogo.
+- `src/capture/`:
+  - `screen.py`: captura de tela em alta taxa de quadros (`dxcam` / `mss`) e acompanhamento da janela do jogo.
+  - `windows.py`: consulta às janelas e aos monitores do Windows.
+  - `chooser.py`: escolha da janela no terminal quando há mais de uma.
 - `src/vision/`:
   - `screens.py`: detecção de telas fixas (`TOWN`, `WORLD_MAP`, `CONFIRM_DUNGEON`, `VICTORY`, `KNOCKED_OUT`) via OpenCV *template matching*.
   - `hud.py`: leitura de HP, Mana, barra de Rampage (HSV) e Nível/XP.
@@ -25,7 +28,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
 - `src/fsm/`:
   - `macro.py`: fluxo fora de combate (cidade, seleção de dungeon, voltar fase em caso de mortes consecutivas, avançar fase após farm).
   - `micro.py`: fluxo em combate (atacar com `J`/`K`/`L`, recuar/curar com `1`/`2`, coletar loot, ignorar itens que não somem ao toque, explorar e contornar obstáculos).
-- `src/input/`: envio de comandos de teclado e mouse (`pydirectinput`) com proteção de *kill switch* (`F12`).
+- `src/input/`: envio de comandos de teclado (`pydirectinput`) e de mouse em qualquer monitor (`SendInput`), com proteção de *kill switch* (`F12`).
 
 ## Pré-requisitos
 
@@ -48,6 +51,39 @@ python -m src.main
 ```
 
 Pressione **`F12`** a qualquer momento para encerrar o bot imediatamente.
+
+Para conferir a captura e as coordenadas dos cliques sem enviar nada ao jogo:
+
+```powershell
+python -m src.main --dry-run
+```
+
+### Janela e monitor do jogo
+
+O jogo pode ficar em qualquer monitor, e a janela pode ser movida ou redimensionada com o bot rodando.
+
+- O bot procura as janelas do `.exe` definido em `window.process_name`, em `config/settings.yaml`. Se não houver
+  nenhuma, procura pelo título exato em `window.title`.
+- Com uma janela só, ela é usada direto. Com mais de uma, o terminal lista título, programa, monitor e tamanho, e
+  você digita o número. `F12` ou `ESC` cancelam a escolha.
+- Se o `.exe` tiver outro nome, use `--choose-window` para escolher entre todas as janelas abertas:
+
+```powershell
+python -m src.main --choose-window
+```
+
+A opção também vale para `src.debug_overlay` e `src.tools.collect_dataset`. No overlay, cancele a escolha com `ESC`.
+
+O bot não troca de janela enquanto a escolhida existir: minimizada, ele espera por ela. Se o jogo for fechado, ele
+solta as teclas e volta a procurar, perguntando de novo se achar mais de uma.
+
+Cada clique só é enviado se o ponto estiver dentro da janela do jogo, com ela em foco e sem outra janela por cima.
+Caso contrário, o motivo aparece no log e o bot tenta de novo depois.
+
+A captura usa o `dxcam` no monitor em que o jogo está. O `mss` assume quando a janela fica entre dois monitores, sai
+em parte da tela ou o `dxcam` falha.
+
+### Overlay de diagnóstico
 
 Para ver em tempo real as detecções, a grade de obstáculos, o caminho A*, a posição estimada e as áreas
 visitadas (azul) e de fronteira (verde), somente leitura:
