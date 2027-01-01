@@ -306,6 +306,7 @@ class MicroFSM:
             traps=self.spikes.traps,
             fire_lanes=fire_lanes,
             floor_model=self._floor_seen,
+            barriers=(self._barriers_opened, self._barriers_failed),
             step_ms=(perf_counter() - began) * 1000,
         )
 
