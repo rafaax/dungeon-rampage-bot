@@ -63,6 +63,7 @@ class MacroFSM:
         self._next_action_at = time.monotonic() + seconds
 
     def step(self, frame: np.ndarray, region: WindowRegion) -> GameScreen:
+        self.controller.release_due()
         screen = self.screen_detector.detect_screen(frame)
         self.recorder.before_step(screen, self.dungeon_nodes[self.metrics.dungeon_index]["name"])
 

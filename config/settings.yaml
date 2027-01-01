@@ -22,6 +22,11 @@ controls:
   potion_2: "2"
   rampage: "b"
 
+input:
+  # Quanto tempo as teclas de golpe, poção e rampage ficam apertadas. O bot as solta no primeiro frame depois disso.
+  # Aumente se o jogo deixar de registrar golpes. Mantenha abaixo de attack_cooldown_seconds.
+  tap_seconds: 0.12
+
 # Regiões normalizadas [x1, y1, x2, y2] (0.0 a 1.0) relativas à janela do jogo
 hud_rois:
   hp_bar: [0.095, 0.045, 0.199, 0.068]

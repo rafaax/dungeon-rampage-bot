@@ -72,7 +72,13 @@ def main() -> None:
     screen_detector = ScreenDetector(root / "assets" / "templates")
     hud_reader = HudReader(config["hud_rois"])
     object_detector = ObjectDetector(root / "models" / "best.pt")
-    controller = InputController(config["controls"], dry_run=args.dry_run, window=capture, stop_event=stop_event)
+    controller = InputController(
+        config["controls"],
+        dry_run=args.dry_run,
+        window=capture,
+        stop_event=stop_event,
+        **(config.get("input") or {}),
+    )
     mode_label = "DRY-RUN" if args.dry_run else ("MACRO-ONLY" if args.macro_only else "COMPLETO")
     recorder = RunRecorder(**(config.get("run_recorder") or {}), mode=mode_label.lower())
     macro_fsm = MacroFSM(
