@@ -24,14 +24,11 @@ class FakeScreens:
     def __init__(self, switch: tuple[int, int, float] | None = None) -> None:
         self.switch = switch
 
-    def find_all(self, *args: object, **kwargs: object) -> list:
-        return []
+    def find_all(self, frame: np.ndarray, name: str, threshold: float) -> list[tuple[int, int, float]]:
+        return [self.switch] if self.switch is not None and name == "floor_switch" else []
 
-    def score_near(self, *args: object, **kwargs: object) -> float:
-        return -1.0
-
-    def find_template(self, frame: np.ndarray, name: str, threshold: float) -> tuple[int, int, float] | None:
-        return self.switch if name == "floor_switch" else None
+    def score_near(self, frame: np.ndarray, name: str, *args: object) -> float:
+        return self.switch[2] if self.switch is not None and name == "floor_switch" else -1.0
 
 
 class Clock:
@@ -63,6 +60,12 @@ def box(label: str, x: int, y: int) -> Detection:
     return Detection(label, 0.9, x - 20, y - 20, x + 20, y + 20)
 
 
+def see_target(fsm: MicroFSM, frame: np.ndarray) -> None:
+    """Frames suficientes para confirmar um botão de chão, que precisa de duas buscas."""
+    for _ in range(micro.SWITCH_SEARCH_FRAMES + 1):
+        fsm.step(frame, HUD)
+
+
 HUD = HudState(hp_ratio=1.0, mana_ratio=1.0, rampage_ratio=0.0, rampage_ready=False)
 
 
@@ -78,7 +81,7 @@ def test_contorna_muro_em_vez_de_andar_contra_ele(
     clock: Clock, detections: list[Detection], switch: tuple[int, int, float] | None, state: MicroState
 ) -> None:
     fsm = make_fsm(detections, switch)
-    fsm.step(make_frame(L_WALL), HUD)
+    see_target(fsm, make_frame(L_WALL))
     assert fsm.state == state
     # Alvo exatamente à direita, atrás do muro: o desvio curto é por cima
     assert "w" in fsm.controller._held_keys
@@ -97,7 +100,7 @@ def test_desiste_de_alvo_isolado_e_explora(
 ) -> None:
     fsm = make_fsm(detections, switch)
     frame = make_frame(CLOSED_ROOM)
-    fsm.step(frame, HUD)
+    see_target(fsm, frame)
     assert fsm.state == state
     assert fsm.controller._held_keys  # reserva pelos raios mantém o personagem em movimento
 
