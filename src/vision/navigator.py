@@ -252,8 +252,12 @@ class VisualNavigator:
         plates: Sequence[tuple[int, int, int, int]],
         classes: np.ndarray | None,
         wall_memory: WallMemory | None = None,
+        solids: Sequence[tuple[int, int, int, int]] = (),
     ) -> tuple[np.ndarray, NavGrid]:
-        """Máscara e grade do frame, com os espinhos marcados: por classes, se houver, ou pelos contornos."""
+        """Máscara e grade do frame, com os espinhos marcados: por classes, se houver, ou pelos contornos.
+
+        solids são áreas do chão que valem como parede, mesmo que pareçam livres.
+        """
         height, width = frame.shape[:2]
         if classes is None:
             mask = self.build_obstacle_mask(frame, detections, wall_memory, passages)
@@ -265,10 +269,17 @@ class VisualNavigator:
             tips = round(self.SPIKE_TIPS * height / VIEW_H)
             free = [(x1, max(0, y1 - tips), x2, y2) for x1, y1, x2, y2 in plates]
             mask = self.build_floor_mask(classes, (width, height), [*passages, *free])
+            solids = [(x1, max(0, y1 - rise), x2, max(0, y2 - rise)) for x1, y1, x2, y2 in solids]
+        scale_x, scale_y = self.work_w / width, self.work_h / height
+        for x1, y1, x2, y2 in solids:
+            mask[int(y1 * scale_y) : math.ceil(y2 * scale_y), int(x1 * scale_x) : math.ceil(x2 * scale_x)] = self.WALL
         grid = self.build_grid(mask)
         self.mark_hazards(grid, plates, (width, height))
         if classes is not None:
             self.mark_spike_cells(grid, classes)
+        if solids and grid.hazard is not None:
+            # Um perigo pode ser atravessado, e estas áreas não
+            grid.hazard &= ~self._cells_under(grid, solids, (width, height))
         return mask, grid
 
     def build_floor_mask(
