@@ -5,7 +5,7 @@ import pytest
 from src.config import load_config
 from src.vision.hud import HudReader
 
-RED, TRAIL, EMPTY = (15, 0, 250), (40, 45, 180), (25, 45, 85)
+RED, TRAIL, EMPTY, BORDER = (15, 0, 250), (40, 45, 180), (25, 45, 85), (0, 110, 240)
 
 
 def frame_with_hp(ratio: float, trail: float = 0.0) -> np.ndarray:
@@ -16,6 +16,7 @@ def frame_with_hp(ratio: float, trail: float = 0.0) -> np.ndarray:
     frame[y1:y2, x1:x2] = EMPTY
     frame[y1:y2, x1 : x1 + int(width * (ratio + trail))] = TRAIL
     frame[y1:y2, x1 : x1 + int(width * ratio)] = RED
+    frame[y1 : y1 + 2, x1:x2] = BORDER
     for color, thickness in ((RED, 4), ((255, 255, 255), 2)):
         cv2.putText(frame, "037 / 243", (x1 + 20, y2 - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, thickness)
     return frame
