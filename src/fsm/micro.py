@@ -59,6 +59,10 @@ REST_DAMAGE = 0.03  # perda de vida que mostra que o lugar não é seguro
 EXIT_RETRY_SECONDS = 15.0
 # Duração da manobra de destravamento
 UNSTUCK_SECONDS = 1.65
+# Antes dela, tempo golpeando o obstáculo, que pode ser quebrável. Dá para dois golpes.
+UNSTUCK_HIT_SECONDS = 0.45
+# Intervalo sem passar por um estado que conta como interrupção dele. Maior que um destravamento inteiro.
+INTERRUPTED_SECONDS = 2.5
 # Tempo perseguindo área nova sem descobrir nenhum bloco antes de desistir do destino. Cruzar meia
 # tela até a fronteira leva cerca de 4.3s, a 150 px/s.
 EXPLORE_STALL_SECONDS = 8.0
@@ -185,6 +189,8 @@ class MicroFSM:
         self._backtrack: tuple[tuple[int, bool] | None, float, float] = (None, 0.0, 0.0)  # alvo, distância, instante
         self._current_heading: tuple[float, float] = (0.0, -1.0)
         self._unstuck_phase_until: float = 0.0
+        self._unstuck_hit_until: float = 0.0
+        self._unstuck_hit_dir: tuple[float, float] = (0.0, -1.0)
         self._unstuck_back_until: float = 0.0
         self._unstuck_back_dir: tuple[float, float] = (-1.0, 0.0)
         self._unstuck_alt_dir: tuple[float, float] = (0.0, -1.0)
@@ -300,6 +306,11 @@ class MicroFSM:
         # 1. Manobra ativa de desvio de parede (recua brevemente e segue numa nova direção livre)
         if now < self._unstuck_phase_until:
             self.state = MicroState.UNSTUCK
+            if now < self._unstuck_hit_until:
+                self._walk(self._unstuck_hit_dir, now)
+                if now >= self._next_attack_at and self.controller.tap("weapon_1"):
+                    self._next_attack_at = now + self.attack_cooldown
+                return
             direction = self._unstuck_back_dir if now < self._unstuck_back_until else self._unstuck_alt_dir
             self._walk(direction, now)
             return
@@ -308,10 +319,10 @@ class MicroFSM:
         if hud.hp_ratio <= self.retreat_hp_threshold and enemies:
             self.state = MicroState.RETREAT_AND_HEAL
             if hud.hp_ratio <= self.potion_hp_threshold and now >= self._next_potion_at:
-                self.controller.press("potion_1")
+                self.controller.tap("potion_1")
                 self._next_potion_at = now + 2.0
             if hud.rampage_ready:
-                self.controller.press("rampage")
+                self.controller.tap("rampage")
             dx, dy = self._away_from_enemies(player_center, enemies)
             # Fugindo não dá para esperar: descarta as direções que levam a espinhos, se sobrar alguma
             memory = self.odometry.memory
@@ -358,7 +369,7 @@ class MicroFSM:
                 self.state = MicroState.COMBAT
                 self._chase_bumps = 0
                 if hud.rampage_ready:
-                    self.controller.press("rampage")
+                    self.controller.tap("rampage")
 
                 # Continua se aproximando suavemente até distância corpo a corpo para manter direção voltada ao alvo
                 moving = self._walk((dx, dy) if dist > melee_stop_px else (0.0, 0.0), now)
@@ -383,8 +394,8 @@ class MicroFSM:
                         for e in enemies
                         if math.hypot(e.center[0] - player_center[0], e.center[1] - player_center[1]) <= attack_range_px * 1.4
                     )
-                    self.controller.press("weapon_2" if nearby_count >= 3 else "weapon_1", duration=0.03)
-                    self._next_attack_at = now + self.attack_cooldown
+                    if self.controller.tap("weapon_2" if nearby_count >= 3 else "weapon_1"):
+                        self._next_attack_at = now + self.attack_cooldown
                 return
 
         if self._rest(hud, grid, now):
@@ -654,7 +665,7 @@ class MicroFSM:
         """Desiste do ponto de retorno se faz tempo que o personagem não chega mais perto dele."""
         trail = self.odometry.memory.trail
         target, best, progress_at = self._backtrack
-        interrupted = now - self._explored_at > 2.0
+        interrupted = now - self._explored_at > INTERRUPTED_SECONDS
         if interrupted or trail.target != target or trail.remaining < best - BACKTRACK_MIN_PROGRESS:
             if trail.target is not None and trail.target != target:
                 logger.info("Sem área nova aqui. Voltando %.0f px pelo caminho já andado.", trail.remaining)
@@ -669,7 +680,7 @@ class MicroFSM:
         # Combate e loot interrompem a exploração sem que isso seja falta de progresso
         elapsed = now - self._explored_at
         self._explored_at = now
-        if elapsed > 2.0 or memory.discovered != self._discovered:
+        if elapsed > INTERRUPTED_SECONDS or memory.discovered != self._discovered:
             self._discovered = memory.discovered
             self._chasing_seconds = 0.0
             return False
@@ -708,8 +719,8 @@ class MicroFSM:
             # Já na célula do alvo: termina a aproximação em linha reta
             return (path.direction if len(path.cells) > 1 else (dx, dy)), False
 
-        # A contagem sobrevive à manobra de destravamento (1.65s), mas não a uma pausa maior
-        if self._isolated_since is None or now - self._isolated_last_at > 2.0:
+        # A contagem sobrevive à manobra de destravamento, mas não a uma pausa maior
+        if self._isolated_since is None or now - self._isolated_last_at > INTERRUPTED_SECONDS:
             self._isolated_since = now
         self._isolated_last_at = now
         gave_up = now - self._isolated_since >= ISOLATED_TIMEOUT_SECONDS
@@ -721,13 +732,15 @@ class MicroFSM:
     def _trigger_unstuck(self, current_dir: tuple[float, float], perpendicular: bool = False) -> None:
         # 0) Tenta quebrar caixas/barris destrutíveis à frente antes de recuar e contornar
         self.controller.set_movement(*current_dir)
-        self.controller.press("weapon_1", duration=0.03)
-        self.controller.press("weapon_1", duration=0.03)
-
+        self.controller.tap("weapon_1")
         now = time.monotonic()
+        self._next_attack_at = now + self.attack_cooldown
+        self._unstuck_hit_dir = current_dir
+        self._unstuck_hit_until = now + UNSTUCK_HIT_SECONDS
+
         # 1) Recua 0.25s na direção oposta para desencostar da parede
         self._unstuck_back_dir = (-current_dir[0], -current_dir[1])
-        self._unstuck_back_until = now + 0.25
+        self._unstuck_back_until = self._unstuck_hit_until + 0.25
 
         # 2) Contorna perpendicularmente ao muro (alternando esquerda/direita) ou rotaciona exploração
         if perpendicular:
@@ -739,7 +752,7 @@ class MicroFSM:
             self._explore_idx = (self._explore_idx + 1) % len(EXPLORE_DIRECTIONS)
             self._unstuck_alt_dir = EXPLORE_DIRECTIONS[self._explore_idx]
 
-        self._unstuck_phase_until = now + UNSTUCK_SECONDS
+        self._unstuck_phase_until = self._unstuck_hit_until + UNSTUCK_SECONDS
         self._current_heading = self._unstuck_alt_dir
         self.stuck_detector.reset()
         self.stuck_recorder.note_unstuck(now)

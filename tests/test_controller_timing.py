@@ -7,12 +7,18 @@ import pytest
 
 from src.capture.windows import WindowRegion
 from src.config import load_config
+from src.fsm import micro
 from src.fsm.macro import MacroFSM
+from src.fsm.micro import MicroFSM
+from src.fsm.states import MicroState
 from src.input.controller import InputController
-from src.vision.hud import HudReader
+from src.vision.detector import Detection
+from src.vision.hud import HudReader, HudState
 from src.vision.screens import GameScreen
+from tests.scenes import make_frame
 
 Keys = list[tuple[str, str]]
+HUD = HudState(hp_ratio=1.0, mana_ratio=1.0, rampage_ratio=0.0, rampage_ready=False)
 
 
 class Clock:
@@ -127,3 +133,42 @@ def test_todo_frame_solta_os_golpes_vencidos(controller: InputController, clock:
     clock.now += controller.tap_seconds + 0.01
     macro.step(np.zeros((720, 1280, 3), np.uint8), WindowRegion(0, 0, 1280, 720))
     assert sent_keys == [("down", "j"), ("up", "j")]
+
+
+class Detector:
+    def __init__(self, *detections: Detection) -> None:
+        self.detections = list(detections)
+
+    def detect(self, _frame: np.ndarray) -> list[Detection]:
+        return self.detections
+
+
+def play(fsm: MicroFSM, controller: InputController, clock: Clock, seconds: float) -> None:
+    frame = make_frame([])
+    for _ in range(round(seconds / 0.05)):
+        clock.now += 0.05
+        controller.release_due()
+        fsm.step(frame, HUD)
+
+
+def test_combate_golpeia_sem_esperar(controller: InputController, clock: Clock, sent_keys: Keys) -> None:
+    enemy = Detection("enemy", 0.9, 700, 340, 740, 380)
+    fsm = MicroFSM(load_config(), Detector(enemy), controller)  # type: ignore[arg-type]
+    play(fsm, controller, clock, 1.0)
+    assert fsm.state == MicroState.COMBAT
+    assert sent_keys.count(("down", "j")) >= 3
+    assert clock.slept == 0.0
+
+
+def test_destravamento_golpeia_duas_vezes_antes_de_recuar(
+    controller: InputController, clock: Clock, sent_keys: Keys
+) -> None:
+    fsm = MicroFSM(load_config(), Detector(), controller)  # type: ignore[arg-type]
+    fsm._trigger_unstuck((0.0, -1.0))
+    play(fsm, controller, clock, micro.UNSTUCK_HIT_SECONDS - 0.05)
+    assert sent_keys.count(("down", "j")) == 2
+    assert controller.direction == (0.0, -1.0)
+    play(fsm, controller, clock, 0.1)
+    assert controller.direction == (0.0, 1.0)
+    assert fsm.state == MicroState.UNSTUCK
+    assert clock.slept == 0.0

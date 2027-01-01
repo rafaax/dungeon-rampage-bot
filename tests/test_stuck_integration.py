@@ -82,6 +82,7 @@ def test_snapshot_recebe_caminho_e_direcao_do_frame(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(game.fsm.stuck_recorder, "observe", lambda snapshot, now: seen.append(snapshot))
     game.play(0.05)
     game.fsm._trigger_unstuck((0.0, -1.0))
+    game.now += micro.UNSTUCK_HIT_SECONDS  # primeiro golpeia o obstáculo, depois recua
     game.play(0.05)
     explore, unstuck = seen
     assert explore.state == MicroState.EXPLORE and explore.path is not None
