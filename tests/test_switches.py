@@ -1,13 +1,33 @@
 """Botões de chão: o par que exige dois jogadores é ignorado, e o botão sozinho continua valendo."""
 
 import logging
+import math
+from pathlib import Path
 
+import cv2
+import numpy as np
 import pytest
 
+from src.config import load_config
+from src.fsm import micro
+from src.fsm.micro import SWITCH_SEARCH_FRAMES, MicroFSM
+from src.fsm.states import MicroState
+from src.input.controller import InputController
+from src.vision import stuck
+from src.vision.detector import Detection
+from src.vision.floor import FLOOR, SPIKES
+from src.vision.hud import HudState
 from src.vision.odometry import ExplorationMemory
+from src.vision.screens import ScreenDetector
 from src.vision.spikes import SpikeTracker, SpikeTrap
 from src.vision.switches import SwitchTracker
+from tests.scenes import camera_view, make_floor, make_world
 
+TEMPLATES = Path(__file__).resolve().parents[1] / "assets" / "templates"
+SWITCH = cv2.imread(str(TEMPLATES / "floor_switch.png"))
+SPIKE = cv2.imread(str(TEMPLATES / "spike_trap_up.png"))
+HUD = HudState(hp_ratio=1.0, mana_ratio=1.0, rampage_ratio=0.0, rampage_ready=False)
+CENTER = 1500  # o personagem começa no centro do mundo
 STEP = 0.05
 Point = tuple[float, float]
 
@@ -41,6 +61,31 @@ RECORDED: list[tuple[float, Point, list[Point]]] = [
     (107.5, (9, -739), [(16, -661)]),
     (112.9, (75, -840), [(10, -628)]),
 ]
+
+
+class Clock:
+    now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    fake = Clock()
+    monkeypatch.setattr(micro, "time", fake)
+    monkeypatch.setattr(stuck, "time", fake)
+    return fake
+
+
+@pytest.fixture(scope="module")
+def screens() -> ScreenDetector:
+    return ScreenDetector(TEMPLATES)
+
+
+@pytest.fixture(scope="module")
+def floor() -> np.ndarray:
+    return make_floor(make_world())
 
 
 def at(x: float, y: float) -> ExplorationMemory:
@@ -203,3 +248,87 @@ def test_ignora_os_botoes_com_as_posicoes_da_partida_gravada() -> None:
     assert len(tracker.switches) == 2
     assert all(switch.paired for switch in tracker.switches)
     assert [t for t in aimed if t > 7.7] == []
+
+
+class World:
+    """Sala aberta com botões e cercado. Faz o papel da tela, do modelo de chão e do jogo."""
+
+    def __init__(self, floor: np.ndarray, switches: list[tuple[int, int]], cage: tuple[int, int] | None) -> None:
+        self.image = floor.copy()
+        self.classes = np.full(floor.shape[:2], FLOOR, np.uint8)
+        self.x = self.y = 0.0
+        self.cage = cage
+        for x, y in switches:
+            self._paste(SWITCH, x, y)
+        for trap in sorted(ring(*cage), key=lambda t: t.y) if cage else []:
+            x, y = round(trap.x), round(trap.y)
+            self._paste(SPIKE, x, y + 20 - SPIKE.shape[0] // 2)
+            self.classes[CENTER + y - 20 : CENTER + y + 20, CENTER + x - 20 : CENTER + x + 20] = SPIKES
+
+    def _paste(self, sprite: np.ndarray, x: int, y: int) -> None:
+        h, w = sprite.shape[:2]
+        top, left = CENTER + y - h // 2, CENTER + x - w // 2
+        self.image[top : top + h, left : left + w] = sprite
+
+    def predict(self, frame: np.ndarray) -> np.ndarray:
+        strip = camera_view(self.classes, round(self.x), round(self.y))[80:640]
+        return cv2.resize(strip, (320, 144), interpolation=cv2.INTER_NEAREST)
+
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        return []
+
+    def view(self) -> np.ndarray:
+        frame = camera_view(self.image, round(self.x), round(self.y))
+        cv2.ellipse(frame, (640, 345), (22, 40), 0, 0, 360, (90, 30, 90), -1)
+        return frame
+
+
+def play(world: World, screens: ScreenDetector, clock: Clock, seconds: float) -> tuple[MicroFSM, list]:
+    """Joga e devolve, por frame, o estado e a posição dos pés."""
+    config = load_config()
+    config["stuck_recorder"] = config["frame_collector"] = {"enabled": False}
+    fsm = MicroFSM(config, world, InputController(config["controls"], dry_run=True), screens, world)  # type: ignore[arg-type]
+    history = []
+    for _ in range(round(seconds / STEP)):
+        clock.now += STEP
+        fsm.step(world.view(), HUD)
+        dx, dy = fsm.controller.direction
+        norm = math.hypot(dx, dy) or 1.0
+        world.x += dx / norm * 150 * STEP
+        world.y += dy / norm * 150 * STEP
+        history.append((fsm.state, world.x, world.y + 25))
+    return fsm, history
+
+
+def test_passa_pela_sala_do_premio_sem_parar(screens: ScreenDetector, floor: np.ndarray, clock: Clock) -> None:
+    world = World(floor, [(-160, -260), (160, -260)], cage=(0, -260))
+    fsm, history = play(world, screens, clock, seconds=7)
+    states = {state for state, _, _ in history}
+    assert MicroState.STEP_ON_SWITCH not in states
+    assert MicroState.WAIT_SPIKES not in states
+    assert len(fsm.switches.cages()) == 1
+    assert not any(abs(x) < 95 and abs(y + 260) < 95 for _, x, y in history)
+    assert math.hypot(world.x, world.y) > 400  # seguiu o mapa
+
+
+def test_pisa_no_botao_sozinho_e_segue(screens: ScreenDetector, floor: np.ndarray, clock: Clock) -> None:
+    world = World(floor, [(300, -100)], cage=None)
+    fsm, history = play(world, screens, clock, seconds=6)
+    going = [index for index, (state, _, _) in enumerate(history) if state == MicroState.STEP_ON_SWITCH]
+    assert going and going[0] <= SWITCH_SEARCH_FRAMES
+    assert any(abs(x - 300) <= 21 and abs(y + 100) <= 21 for _, x, y in history)
+    assert fsm.switches.switches[0].done
+    assert history[-1][0] == MicroState.EXPLORE
+    assert going[-1] < len(history) - 30  # não volta a ele
+
+
+def test_outra_fase_comeca_sem_memoria(screens: ScreenDetector, floor: np.ndarray, clock: Clock) -> None:
+    world = World(floor, [(-160, -260), (160, -260)], cage=(0, -260))
+    fsm, _ = play(world, screens, clock, seconds=1)
+    assert fsm.switches.switches and fsm.switches.cages()
+    fsm.reset_run()
+    assert fsm.switches.switches == []
+    assert fsm.switches.cages() == []
+    assert not fsm.switches.in_cage(0, -260)
+    memory = at(0, 0)
+    assert fsm.switches.solid_boxes(memory) == []

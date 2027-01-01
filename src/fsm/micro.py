@@ -25,6 +25,7 @@ from src.vision.passages import PassageTracker
 from src.vision.screens import ScreenDetector
 from src.vision.spikes import SpikeTracker
 from src.vision.stuck import StuckDetector
+from src.vision.switches import SwitchTracker
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,8 @@ BACKTRACK_STALL_SECONDS = 8.0
 BACKTRACK_MIN_PROGRESS = 30.0
 # A busca custa cerca de 6 ms, e em 4 frames o personagem anda no máximo 30 px
 SWITCH_SEARCH_FRAMES = 4
+# Pausa depois de ficar sem caminho até o botão. O tempo total gasto com ele continua contando.
+SWITCH_RETRY_SECONDS = 3.0
 # Raio, em células da grade, dos contornos desenhados pelo próprio botão de chão
 SWITCH_CLEAR_RADIUS = 2
 
@@ -165,6 +168,7 @@ class MicroFSM:
         self.exit_gate = ExitGate(screen_detector)
         self.fire = FireTracker(screen_detector)
         self.barriers = BarrierTracker(screen_detector)
+        self.switches = SwitchTracker(screen_detector)
         self.decoys = DecoyFilter()
         self.stuck_detector = StuckDetector(
             timeout_seconds=combat_cfg["stuck_timeout_seconds"],
@@ -186,6 +190,8 @@ class MicroFSM:
         self.fire.reset()
         self.decoys.reset()
         self.barriers.reset()
+        self.switches.reset()
+        self.spikes.seal(self.switches.in_cage)
         self.stuck_detector.reset()
         self.stuck_recorder.reset()
         self.frame_collector.reset()
@@ -198,7 +204,6 @@ class MicroFSM:
         self._loot_step_at: float = 0.0
         self._ignore_far_enemies_until: float = 0.0
         self._ignore_switch_until: float = 0.0
-        self._switch: tuple[int, int, float] | None = None
         self._switch_searches: int = 0
         self._ignore_exit_until: float = 0.0
         self._forget_exit_until: float = 0.0
@@ -319,10 +324,11 @@ class MicroFSM:
         if classes is not None:
             self.spikes.complete_rows(classes, memory)
         plates = self.spikes.boxes(frame, memory)
+        solids = self.switches.solid_boxes(memory)
         if classes is not None:
-            return self.navigator.grid_for(frame, detections, passages, plates, classes)
+            return self.navigator.grid_for(frame, detections, passages, plates, classes, solids=solids)
         passages = passages + self.spikes.boxes(frame, memory, spikes=True)
-        mask, grid = self.navigator.grid_for(frame, detections, passages, plates, None, self.odometry.walls)
+        mask, grid = self.navigator.grid_for(frame, detections, passages, plates, None, self.odometry.walls, solids)
         self.navigator.mark_doubtful(grid, self.odometry.walls, detections, (frame.shape[1], frame.shape[0]))
         return mask, grid
 
@@ -368,7 +374,7 @@ class MicroFSM:
             # Fugindo não dá para esperar: descarta as direções que levam a espinhos, se sobrar alguma
             memory = self.odometry.memory
             safe_rays = [r for r in rays if self.spikes.blocks((r.dx, r.dy), memory, now) is None]
-            sx, sy = self.navigator.steer((dx, dy), safe_rays or rays)
+            sx, sy = self.switches.keep_out(self.navigator.steer((dx, dy), safe_rays or rays), memory)
             moving = self.controller.set_movement(sx, sy)
             self._check_stuck(shift, moving, (sx, sy))
             return
@@ -442,20 +448,9 @@ class MicroFSM:
         if self._rest(hud, grid, now):
             return
 
-        # 4. Pisar no botão de chão (placa de pressão) para liberar portões quando não há inimigos
-        if self.screen_detector is not None and now >= self._ignore_switch_until:
-            switch = self._find_switch(frame)
-            if switch is not None:
-                self.state = MicroState.STEP_ON_SWITCH
-                (sx, sy), gave_up = self._steer_to(
-                    (switch[0], switch[1]), (w, h), grid, rays, now, clear_radius=SWITCH_CLEAR_RADIUS
-                )
-                moving = self._walk((sx, sy), now)
-                if gave_up or self._spike_wait_expired(now):
-                    self._ignore_switch_until = now + 3.0
-                else:
-                    self._check_stuck(shift, moving, (sx, sy), perpendicular=True)
-                return
+        # 4. Pisar no botão de chão que está sozinho na sala, que pode abrir um portão
+        if self._go_to_switch(frame, shift, grid, rays, now):
+            return
 
         # Portão de saída à vista e nenhum inimigo por perto: conclui a fase
         if self._go_to_exit(shift, (w, h), grid, rays, now):
@@ -743,12 +738,34 @@ class MicroFSM:
             return reachable
         return enemies if now - self._reached_at < REACH_GRACE_SECONDS else []
 
-    def _find_switch(self, frame: np.ndarray) -> tuple[int, int, float] | None:
-        """Botão de chão na tela. Procura a cada SWITCH_SEARCH_FRAMES e repete o resultado nos outros."""
-        if self.screen_detector is not None and self._switch_searches % SWITCH_SEARCH_FRAMES == 0:
-            self._switch = self.screen_detector.find_template(frame, "floor_switch", threshold=0.72)
+    def _go_to_switch(
+        self, frame: np.ndarray, shift: CameraShift | None, grid: NavGrid, rays: list[RayResult], now: float
+    ) -> bool:
+        """Procura botões de chão e vai até o que ainda vale pisar. Devolve se assumiu o frame."""
+        memory = self.odometry.memory
+        if self._switch_searches % SWITCH_SEARCH_FRAMES == 0:
+            self.switches.search(frame, memory)
+            self.switches.find_cages(self.spikes)
         self._switch_searches += 1
-        return self._switch
+        if now < self._ignore_switch_until:
+            return False
+        switch = self.switches.target(memory)
+        if switch is None or not self.switches.pursue(switch, memory, now):
+            return False
+
+        self.state = MicroState.STEP_ON_SWITCH
+        h, w = frame.shape[:2]
+        # O centro da tela é o tronco, e quem pisa são os pés
+        x = VIEW_W / 2 + switch.x - memory.world_x
+        y = VIEW_H / 2 + switch.y - memory.world_y - self.spikes.FEET_Y
+        target = round(x * w / VIEW_W), round(y * h / VIEW_H)
+        direction, gave_up = self._steer_to(target, (w, h), grid, rays, now, clear_radius=SWITCH_CLEAR_RADIUS)
+        moving = self._walk(direction, now)
+        if gave_up or self._spike_wait_expired(now):
+            self._ignore_switch_until = now + SWITCH_RETRY_SECONDS
+        else:
+            self._check_stuck(shift, moving, direction, perpendicular=True)
+        return True
 
     def _rest(self, hud: HudState, grid: NavGrid, now: float) -> bool:
         """Para e recupera vida, se ela está baixa e nada o ameaça. Devolve se assumiu o frame."""
@@ -822,6 +839,11 @@ class MicroFSM:
     def _walk(self, direction: tuple[float, float], now: float) -> bool:
         """Anda na direção dada, mas para e espera antes de uma placa com os espinhos para cima."""
         memory = self.odometry.memory
+        if direction != (0.0, 0.0):
+            direction = self.switches.keep_out(direction, memory)
+            if direction == (0.0, 0.0):
+                self.controller.set_movement(0.0, 0.0)
+                return True  # como diante de uma parede: sem sair do lugar, conta como travado
         distance = self.spikes.blocks(direction, memory, now)
         if distance is None:
             return self.controller.set_movement(*direction)
