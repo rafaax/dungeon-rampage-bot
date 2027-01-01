@@ -3,6 +3,16 @@ from typing import Sequence
 import cv2
 import numpy as np
 
+# Partes do recorte das barras de vida e mana, em fração da altura ou da largura
+BORDER_COLUMNS = (0.06, 0.23)  # moldura laranja, na primeira linha
+ABOVE_TEXT_ROWS = (0.1875, 0.25)  # faixa da barra acima dos números
+LEFT_ROWS = (0.5625, 0.9375)  # parte de baixo da barra, usada só à esquerda dos números
+LEFT_COLUMNS = 0.13
+
+# Onde a barra começa e termina, em fração da largura do recorte. O começo fica atrás do retrato, fora do
+# recorte. Valores ajustados em capturas reais, comparando a borda da barra com o número escrito nela.
+BAR_START, BAR_END = -0.067, 0.985
+
 
 @dataclass
 class HudState:
@@ -47,6 +57,40 @@ def _rightmost_fill_ratio(
     return float((indices[-1] + 1) / crop.shape[1])
 
 
+def _bar_ratio(crop: np.ndarray, channel: int, above_text_min: float, left_min: float) -> float:
+    """Mede uma barra com números por cima (vida ou mana) pela borda direita do preenchimento.
+
+    A cor é lida só onde o texto não chega: na faixa acima dos números e, à esquerda deles, na parte de baixo
+    da barra. O brilho da HUD muda de uma partida para outra, então os limiares são relativos ao da moldura.
+
+    `channel` é o canal BGR da cor da barra. Ele entra menos o verde, o que zera o branco dos números.
+    """
+    if crop.size == 0:
+        return 0.0
+    height, width = crop.shape[:2]
+    pixels = crop.astype(np.float32)
+
+    def rows(span: tuple[float, float]) -> slice:
+        top = round(span[0] * height)
+        return slice(top, max(top + 1, round(span[1] * height)))
+
+    border = float(np.median(pixels[0, round(BORDER_COLUMNS[0] * width) : round(BORDER_COLUMNS[1] * width), 2]))
+    if not border > 0:
+        return 0.0
+
+    color = (pixels[:, :, channel] - pixels[:, :, 1]) / border
+    filled = color[rows(ABOVE_TEXT_ROWS)].mean(axis=0) > above_text_min
+    left = round(LEFT_COLUMNS * width)
+    filled[:left] |= color[rows(LEFT_ROWS), :left].mean(axis=0) > left_min
+
+    indices = np.flatnonzero(filled)
+    if len(indices) == 0:
+        # O que resta está atrás do retrato: entre zero e BAR_START. Fica o meio desse intervalo.
+        return -BAR_START / (BAR_END - BAR_START) / 2
+    edge = (indices[-1] + 1) / width
+    return float(np.clip((edge - BAR_START) / (BAR_END - BAR_START), 0.0, 1.0))
+
+
 class HudReader:
     """Extrai métricas da HUD (HP, Mana, Rampage) via segmentação de cor HSV."""
 
@@ -58,15 +102,10 @@ class HudReader:
         mana_crop = _crop_normalized(frame, self.hud_rois["mana_bar"])
         rampage_crop = _crop_normalized(frame, self.hud_rois["rampage_bar"])
 
-        hp_ratio = _rightmost_fill_ratio(
-            hp_crop,
-            # O brilho mínimo exclui o rastro escuro do dano recente, que ainda encolhe até a vida real
-            [((0, 140, 205), (10, 255, 255)), ((170, 140, 205), (180, 255, 255))],
-        )
-        mana_ratio = _rightmost_fill_ratio(
-            mana_crop,
-            [((125, 100, 140), (155, 255, 255))],
-        )
+        # Os limiares ficam entre o preenchimento e o rastro escuro do dano recente, que ainda encolhe até o
+        # valor real
+        hp_ratio = _bar_ratio(hp_crop, channel=2, above_text_min=0.60, left_min=0.72)
+        mana_ratio = _bar_ratio(mana_crop, channel=0, above_text_min=0.3, left_min=0.55)
         rampage_ratio = _rightmost_fill_ratio(
             rampage_crop,
             [((10, 150, 170), (35, 255, 255))],
