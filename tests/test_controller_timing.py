@@ -5,8 +5,12 @@ import numpy as np
 import pydirectinput
 import pytest
 
+from src.capture.windows import WindowRegion
 from src.config import load_config
+from src.fsm.macro import MacroFSM
 from src.input.controller import InputController
+from src.vision.hud import HudReader
+from src.vision.screens import GameScreen
 
 Keys = list[tuple[str, str]]
 
@@ -33,7 +37,8 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
 
 @pytest.fixture
 def controller() -> InputController:
-    return InputController(load_config()["controls"])
+    config = load_config()
+    return InputController(config["controls"], **config["input"])
 
 
 def test_trocar_de_direcao_nao_espera(controller: InputController, clock: Clock, sent_keys: Keys) -> None:
@@ -55,6 +60,29 @@ def test_trocar_de_direcao_custa_no_maximo_5_ms(controller: InputController) -> 
     assert float(np.median(costs)) < 0.005
 
 
+def test_golpe_fica_apertado_pelo_tempo_configurado_sem_esperar(
+    controller: InputController, clock: Clock, sent_keys: Keys
+) -> None:
+    assert controller.tap("weapon_1")
+    clock.now += controller.tap_seconds - 0.01
+    controller.release_due()
+    assert not controller.tap("weapon_1")  # ainda apertada
+    assert sent_keys == [("down", "j")]
+    clock.now += 0.02
+    controller.release_due()
+    assert sent_keys == [("down", "j"), ("up", "j")]
+    assert controller.tap("weapon_1")
+    assert clock.slept == 0.0
+
+
+def test_andar_nao_solta_o_golpe(controller: InputController, clock: Clock, sent_keys: Keys) -> None:
+    controller.tap("weapon_1")
+    controller.set_movement(1.0, 0.0)
+    controller.set_movement(0.0, 0.0)
+    assert ("up", "j") not in sent_keys
+    assert controller.direction == (0.0, 0.0)
+
+
 def test_tecla_de_menu_mantem_o_ritmo(controller: InputController, clock: Clock, sent_keys: Keys) -> None:
     controller.press("esc")
     assert sent_keys == [("down", "esc"), ("up", "esc")]
@@ -65,18 +93,37 @@ def test_failsafe_interrompe_mas_as_teclas_sao_soltas(
     controller: InputController, sent_keys: Keys, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     controller.set_movement(1.0, 0.0)
+    controller.tap("weapon_1")
     monkeypatch.setattr(pydirectinput, "position", lambda: (0, 0))
     with pytest.raises(pydirectinput.FailSafeException):
         controller.set_movement(-1.0, 0.0)
+    with pytest.raises(pydirectinput.FailSafeException):
+        controller.tap("weapon_2")
     controller.release_all()
-    assert sent_keys[1:] == [("up", "d")]
+    assert sorted(sent_keys[2:]) == [("up", "d"), ("up", "j")]
     assert pydirectinput.FAILSAFE is True
     controller.release_all()
-    assert len(sent_keys) == 2
+    assert len(sent_keys) == 4
 
 
 def test_dry_run_nao_envia_teclas(sent_keys: Keys) -> None:
     controller = InputController(load_config()["controls"], dry_run=True)
+    controller.tap("weapon_1")
     controller.set_movement(1.0, 0.0)
+    controller.release_due()
     controller.release_all()
     assert sent_keys == []
+
+
+class UnknownScreen:
+    def detect_screen(self, _frame: np.ndarray) -> GameScreen:
+        return GameScreen.UNKNOWN
+
+
+def test_todo_frame_solta_os_golpes_vencidos(controller: InputController, clock: Clock, sent_keys: Keys) -> None:
+    config = load_config()
+    macro = MacroFSM(config, UnknownScreen(), HudReader(config["hud_rois"]), None, controller)  # type: ignore[arg-type]
+    controller.tap("weapon_1")
+    clock.now += controller.tap_seconds + 0.01
+    macro.step(np.zeros((720, 1280, 3), np.uint8), WindowRegion(0, 0, 1280, 720))
+    assert sent_keys == [("down", "j"), ("up", "j")]
