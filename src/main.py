@@ -1,5 +1,7 @@
 import argparse
+from collections.abc import Callable
 import logging
+import math
 import threading
 import time
 from pathlib import Path
@@ -9,6 +11,7 @@ from src.capture.chooser import WindowSelectionCancelled
 from src.capture.screen import ScreenCapture
 from src.config import load_config
 from src.fsm.macro import MacroFSM
+from src.fsm.session import SessionLimit
 from src.input.controller import InputController
 from src.input.window_messages import WindowMessages
 from src.tools.run_recorder import RunRecorder
@@ -38,16 +41,32 @@ def start_kill_switch(stop_event: threading.Event, key_name: str) -> keyboard.Li
     return listener
 
 
+def positive(kind: Callable[[str], float]) -> Callable[[str], float]:
+    """Tipo de argumento que recusa zero, negativos e valores que não são números."""
+
+    def parse(text: str) -> float:
+        try:
+            value = kind(text)
+        except ValueError:
+            value = 0
+        if not 0 < value < math.inf:
+            raise argparse.ArgumentTypeError(f"'{text}' não é um número maior que zero")
+        return value
+
+    return parse
+
+
 def run_loop(
     capture: ScreenCapture,
     macro_fsm: MacroFSM,
     controller: InputController,
+    limit: SessionLimit,
     stop_event: threading.Event,
     frame_interval: float,
     dry_run: bool = False,
 ) -> None:
-    """Joga até o kill switch."""
-    while not stop_event.is_set():
+    """Joga até o kill switch ou o limite da sessão."""
+    while not stop_event.is_set() and not limit.tick():
         tick_start = time.monotonic()
         frame = capture.grab()
         if frame is not None and capture.region is not None:
@@ -87,6 +106,18 @@ def main() -> None:
         action="store_true",
         help="Joga com a janela do jogo sem foco, mesmo coberta. O mesmo que window.background: true.",
     )
+    parser.add_argument(
+        "--max-runs",
+        type=positive(int),
+        metavar="N",
+        help="Para depois de N partidas, com vitória ou derrota, já fora da fase.",
+    )
+    parser.add_argument(
+        "--max-minutes",
+        type=positive(float),
+        metavar="MIN",
+        help="Para depois deste tempo, terminando antes a partida em curso.",
+    )
     args = parser.parse_args()
 
     config = load_config()
@@ -118,6 +149,7 @@ def main() -> None:
     )
     mode_label = "DRY-RUN" if args.dry_run else ("MACRO-ONLY" if args.macro_only else "COMPLETO")
     recorder = RunRecorder(**(config.get("run_recorder") or {}), mode=mode_label.lower())
+    limit = SessionLimit(args.max_runs, args.max_minutes * 60 if args.max_minutes else None)
     macro_fsm = MacroFSM(
         config,
         screen_detector,
@@ -127,6 +159,7 @@ def main() -> None:
         macro_only=args.macro_only,
         floor_segmenter=load_segmenter(config, root),
         recorder=recorder,
+        limit=limit,
     )
 
     frame_interval = 1.0 / max(1, config["loop"]["target_fps"])
@@ -135,7 +168,7 @@ def main() -> None:
         logger.info("Modo sem foco: pode usar outras janelas. Não minimize a do jogo.")
 
     try:
-        run_loop(capture, macro_fsm, controller, stop_event, frame_interval, args.dry_run)
+        run_loop(capture, macro_fsm, controller, limit, stop_event, frame_interval, args.dry_run)
     except WindowSelectionCancelled as exc:
         logger.warning("%s", exc)
     finally:

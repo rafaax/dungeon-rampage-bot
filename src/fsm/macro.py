@@ -5,6 +5,7 @@ import numpy as np
 
 from src.capture.screen import WindowRegion
 from src.fsm.micro import MicroFSM
+from src.fsm.session import SessionLimit
 from src.fsm.states import MacroState, SessionMetrics
 from src.input.controller import InputController
 from src.tools.run_recorder import RunRecorder
@@ -14,6 +15,8 @@ from src.vision.hud import HudReader
 from src.vision.screens import GameScreen, ScreenDetector
 
 logger = logging.getLogger(__name__)
+
+MENUS = (GameScreen.TOWN, GameScreen.WORLD_MAP, GameScreen.DUNGEON_CONFIRM)
 
 # Alguns botões demoram a aparecer ou a ficar verdes: só depois disto a falta deles é um problema
 MISSING_BUTTON_SECONDS = 5.0
@@ -33,6 +36,7 @@ class MacroFSM:
         macro_only: bool = False,
         floor_segmenter: Segmenter | None = None,
         recorder: RunRecorder | None = None,
+        limit: SessionLimit | None = None,
     ) -> None:
         self.config = config
         self.screen_detector = screen_detector
@@ -40,6 +44,7 @@ class MacroFSM:
         self.controller = controller
         self.macro_only = macro_only
         self.recorder = recorder or RunRecorder(enabled=False)
+        self.limit = limit or SessionLimit()
         self.micro = MicroFSM(
             config,
             object_detector,
@@ -100,7 +105,9 @@ class MacroFSM:
             self._warn_missing_at.clear()
         self.recorder.before_step(screen, self.dungeon_nodes[self.metrics.dungeon_index]["name"])
 
-        if screen == GameScreen.TOWN:
+        if screen in MENUS and self._stop_in_menus():
+            pass
+        elif screen == GameScreen.TOWN:
             self._handle_town(frame, region)
         elif screen == GameScreen.WORLD_MAP:
             self._handle_world_map(region)
@@ -115,6 +122,17 @@ class MacroFSM:
 
         self.recorder.after_step(screen)
         return screen
+
+    def _stop_in_menus(self) -> bool:
+        """Com o limite da sessão atingido, não clica em mais nada. Devolve False se o bot deve seguir."""
+        self.limit.expect_run()
+        if not self.limit.reached:
+            return False
+        self.controller.release_all()
+        # Logo depois de um clique, a fase escolhida ainda pode estar abrindo
+        if self._can_act():
+            self.limit.in_menus()
+        return True
 
     def _handle_town(self, frame: np.ndarray, region: WindowRegion) -> None:
         self.state = MacroState.TOWN
@@ -196,6 +214,8 @@ class MacroFSM:
         self.micro.step(frame, hud)
 
     def _handle_defeat(self, frame: np.ndarray, region: WindowRegion) -> None:
+        if not self._outcome_recorded:
+            self.limit.run_finished()
         self.state = MacroState.HANDLE_DEFEAT
         self.micro.reset_run()
         self.controller.release_all()
@@ -232,6 +252,8 @@ class MacroFSM:
             self._set_cooldown(2.0)
 
     def _handle_victory(self, frame: np.ndarray, region: WindowRegion) -> None:
+        if not self._outcome_recorded:
+            self.limit.run_finished()
         self.state = MacroState.HANDLE_VICTORY
         self.micro.reset_run()
         self.controller.release_all()
@@ -261,10 +283,12 @@ class MacroFSM:
         if not continue_btn:
             return
 
-        if self.metrics.farming_mode:
-            logger.info("VICTORY (modo farm) -> pressionando ESC para voltar e repetir a mesma dungeon")
+        if self.metrics.farming_mode or self.limit.reached:
+            reason = "fim da sessão" if self.limit.reached else "modo farm"
+            logger.info("VICTORY (%s) -> pressionando ESC para voltar sem avançar de dungeon", reason)
             self.controller.press("esc")
             self.recorder.expect_run()
+            self.limit.expect_run()
             self._set_cooldown(1.5)
         else:
             next_index = min(self.metrics.dungeon_index + 1, len(self.dungeon_nodes) - 1)
@@ -277,4 +301,5 @@ class MacroFSM:
             if self.controller.click_pixel(region, continue_btn[0], continue_btn[1]):
                 self.metrics.dungeon_index = next_index
                 self.recorder.expect_run()
+                self.limit.expect_run()
             self._set_cooldown(2.0)
