@@ -4,8 +4,10 @@ import cv2
 import numpy as np
 import pytest
 
+from src.tools.floor_annotator import Annotator, MaskEditor, ordered_names
 from src.tools.floor_dataset import (
-    KNIGHT, FloorColors, Sample, draft_floor, fill_from_nearest, load_samples, pick_varied, similarity, trail_seeds,
+    FLOOR, IGNORE, KNIGHT, TOP, WALL, FloorColors, Sample, draft_floor, fill_from_nearest, load_samples,
+    pick_varied, similarity, trail_seeds, write_png,
 )
 
 CREAM, BROWN, ORANGE = (215, 245, 255), (20, 60, 90), (70, 150, 230)
@@ -91,3 +93,49 @@ def test_load_samples_skips_an_image_without_data(tmp_path) -> None:
     (folder / "auto_2.json").write_text(json.dumps(data), encoding="utf-8")
     samples = load_samples(tmp_path)
     assert [(s.path.name, s.run) for s in samples] == [("auto_2.jpg", "r1")]
+
+
+def _editor() -> MaskEditor:
+    mask = np.zeros((720, 1280), np.uint8)
+    mask[:TOP] = IGNORE
+    return MaskEditor(_room(), mask)
+
+
+def test_fill_stops_at_the_outline_and_undo_restores() -> None:
+    editor = _editor()
+    editor.checkpoint()
+    editor.fill((640, 360), FLOOR)
+    assert editor.mask[200, 400] == FLOOR and editor.mask[360, 200] == WALL
+    editor.undo()
+    assert not (editor.mask == FLOOR).any()
+
+
+def test_brush_never_paints_over_the_hud() -> None:
+    editor = _editor()
+    editor.stroke((600, TOP), (700, TOP), 20, FLOOR)
+    assert editor.mask[TOP + 5, 650] == FLOOR and editor.mask[TOP - 5, 650] == IGNORE
+
+
+def test_space_saves_the_mask_and_reopening_continues_from_the_next(tmp_path) -> None:
+    for name in ("images", "drafts"):
+        (tmp_path / name).mkdir()
+    for stem in ("a", "b"):
+        write_png(tmp_path / "images" / f"{stem}.png", _room())
+        write_png(tmp_path / "drafts" / f"{stem}.png", np.zeros((720, 1280), np.uint8))
+    names = ["a.png", "b.png"]
+    annotator = Annotator(tmp_path, names)
+    annotator.on_mouse(cv2.EVENT_LBUTTONDOWN, 640, 360, cv2.EVENT_FLAG_CTRLKEY, None)
+    assert annotator.on_key(ord(" "))
+    saved = cv2.imread(str(tmp_path / "masks" / "a.png"), cv2.IMREAD_GRAYSCALE)
+    assert saved[360, 640] == FLOOR
+    assert Annotator(tmp_path, names).index == 1
+    assert annotator.render().shape == (720, 1280, 3)
+
+
+def test_annotator_alternates_runs_and_starts_with_the_knight_fortress(tmp_path) -> None:
+    rows = [f"a{i}.jpg,r1,{KNIGHT},0.9" for i in range(3)] + [f"b{i}.jpg,r2,{KNIGHT},0.1" for i in range(3)]
+    lines = ["image,run,biome,grid_disagreement", "g.jpg,r3,gelo,1.0", *rows]
+    (tmp_path / "index.csv").write_text("\n".join(lines), encoding="utf-8")
+    names = ordered_names(tmp_path)
+    assert names[-1] == "g.jpg"
+    assert all({names[i][0], names[i + 1][0]} == {"a", "b"} for i in (0, 2, 4))
