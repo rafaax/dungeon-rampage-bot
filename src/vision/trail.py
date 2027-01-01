@@ -56,6 +56,8 @@ class Trail:
         self.arrived_frames = 0  # frames no ponto de retorno sem achar a área nova
         self.remaining = 0.0  # quanto falta andar até ele
         self.crossing: Point | None = None  # destino além dos espinhos, enquanto os atravessa
+        self.crossing_from: Point = (0.0, 0.0)  # de onde saiu para atravessar
+        self.crossing_lost = 0  # frames seguidos sem caminho até ele
 
     def walk_to(self, x: float, y: float) -> None:
         """Registra a posição do personagem. Chamado uma vez por frame."""

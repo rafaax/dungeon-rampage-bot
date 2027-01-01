@@ -125,6 +125,9 @@ class VisualNavigator:
     # A grade fica na altura do centro da tela, que é o tronco. Os pés pisam este tanto abaixo (de 720 px).
     FEET_BELOW = 25
     SPIKE_TIPS = 24
+    # Frames sem caminho até o outro lado dos espinhos antes de desistir de atravessar
+    MAX_CROSSING_LOST = 10
+    CROSSING_STEP = 80  # quanto empurra o destino que caiu em cima deles, em pixels de uma tela 1280x720
     # Falha do modelo de chão, menor que qualquer obstáculo de verdade (em pixels da imagem de trabalho)
     MIN_WALL_AREA = 25
     FEET_CLEAR = 5
@@ -396,6 +399,12 @@ class VisualNavigator:
     def mark_hazards(grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], frame_size: tuple[int, int]) -> None:
         """Marca áreas (x1, y1, x2, y2) do frame que o A* só deve cruzar se não houver outro caminho."""
         grid.hazard = VisualNavigator._cells_under(grid, boxes, frame_size)
+        # Uma fileira logo depois da borda, já debaixo da HUD, ainda está no caminho de quem sai por ali. Sem
+        # isto, a saída parece livre de longe e perigosa de perto, e o personagem vai e volta entre as duas.
+        first, last = VisualNavigator._playable_rows(grid)
+        reach = math.ceil(VisualNavigator.BEYOND_BORDER * grid.rows / VIEW_H)
+        grid.hazard[first] |= grid.hazard[max(0, first - reach) : first].any(axis=0)
+        grid.hazard[last] |= grid.hazard[last + 1 : last + 1 + reach].any(axis=0)
 
     @staticmethod
     def mark_danger(grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], frame_size: tuple[int, int]) -> None:
@@ -676,6 +685,8 @@ class VisualNavigator:
             path = choose(crossing, memory, only_new=True) if behind_hazard else None
             if path is not None:
                 trail.crossing = memory.goal
+                trail.crossing_from = memory.world_x, memory.world_y
+                trail.crossing_lost = 0
                 return path
             trail.arrived_frames += 1
             if trail.arrived_frames > trail.MAX_ARRIVED_FRAMES:
@@ -713,9 +724,25 @@ class VisualNavigator:
         crossing = memory.trail.crossing
         if crossing is None:
             return None
+        if grid.hazard is not None and math.dist(crossing, (memory.world_x, memory.world_y)) < self.CROSSING_STEP:
+            # Escolhido de longe, o destino pode cair na própria fileira. Parar ali é o pior lugar: segue adiante.
+            if grid.hazard[self._window(*grid.start, 2)].any():
+                start = memory.trail.crossing_from
+                length = math.dist(crossing, start) or 1.0
+                crossing = memory.trail.crossing = (
+                    crossing[0] + (crossing[0] - start[0]) / length * self.CROSSING_STEP,
+                    crossing[1] + (crossing[1] - start[1]) / length * self.CROSSING_STEP,
+                )
         target = 0.5 + (crossing[0] - memory.world_x) / VIEW_W, 0.5 + (crossing[1] - memory.world_y) / VIEW_H
         path = self.plan_to(grid, target)
-        if path is None or grid.hazard is None or not any(grid.hazard[y, x] for x, y in path.cells):
+        if path is None:
+            # Os espinhos subindo ou um efeito na tela fecham o caminho por alguns frames
+            memory.trail.crossing_lost += 1
+            if memory.trail.crossing_lost > self.MAX_CROSSING_LOST:
+                memory.trail.crossing = None
+            return None
+        memory.trail.crossing_lost = 0
+        if grid.hazard is None or not any(grid.hazard[y, x] for x, y in path.cells):
             memory.trail.crossing = None
             return None
         memory.goal = crossing

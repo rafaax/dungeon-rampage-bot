@@ -234,3 +234,31 @@ def test_deduced_plate_disappears_when_the_model_stops_seeing_it() -> None:
     for _ in range(tracker.MAX_MISSES):
         tracker.complete_rows(_plates_on_screen(800), memory)
     assert len(tracker.traps) == 1
+
+
+def test_plates_just_beyond_the_border_are_still_a_hazard() -> None:
+    _, grid = _grid(_classes())
+    VisualNavigator.mark_hazards(grid, [(800, 30, 848, 70)], SIZE)
+    assert grid.hazard[4, 41] and not grid.hazard[4, 30] and not grid.hazard[5, 41]
+
+
+def test_crossing_survives_a_short_loss_of_the_path() -> None:
+    navigator, grid = _grid(_classes(((0, 80, 1280, 300), WALL)))
+    memory = ExplorationMemory()
+    memory.trail.crossing = (0.0, -250.0)
+    for _ in range(navigator.MAX_CROSSING_LOST):
+        assert navigator._keep_crossing(grid, memory) is None
+    assert memory.trail.crossing is not None
+    navigator._keep_crossing(grid, memory)
+    assert memory.trail.crossing is None
+
+
+def test_crossing_never_ends_on_top_of_the_plates() -> None:
+    """O destino, escolhido de longe, caía na própria fileira, e ele parava em cima dos espinhos."""
+    navigator, grid = _grid(_classes())
+    VisualNavigator.mark_hazards(grid, [(560, 340, 720, 380)], SIZE)
+    memory = ExplorationMemory()
+    memory.trail.crossing, memory.trail.crossing_from = (0.0, 0.0), (0.0, 150.0)
+    path = navigator._keep_crossing(grid, memory)
+    assert path is not None and path.direction != (0.0, 0.0)
+    assert not grid.hazard[path.goal[1], path.goal[0]]
