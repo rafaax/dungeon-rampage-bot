@@ -19,6 +19,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `odometry.py`: posição do personagem no mapa pelo deslocamento da câmera e memória das áreas visitadas na fase.
   - `passages.py`: reconhecimento de pontes de madeira, arcos e portões da coroa, que a máscara de obstáculos confundiria com parede.
   - `spikes.py`: armadilhas de espinhos, atravessadas só com os espinhos recolhidos.
+  - `barriers.py`: obstáculos quebráveis, como caixotes. Sem área nova alcançável, o bot golpeia os que fecham o caminho.
   - `decoys.py`: descarta enfeites que o detector confunde com inimigos, como pilhas de caveiras.
   - `fire.py`: lançadores de fogo e a faixa que o jato alcança.
   - `exit_gate.py`: portão da caveira, a saída que conclui a fase depois do chefe.
@@ -102,7 +103,7 @@ Cada partida fica gravada em uma pasta de `logs/runs/`, com:
 
 - `run.log`: as mensagens do console.
 - `frames.jsonl`: uma linha por frame com estado, posição, direção, vida, inimigos, destino, espinhos conhecidos,
-  faixas de fogo e se a grade veio do modelo de chão (`modelo`) ou dos contornos (`contornos`).
+  faixas de fogo, barreiras abertas e abandonadas e se a grade veio do modelo de chão (`modelo`) ou dos contornos (`contornos`).
 - `images/`: a tela limpa a cada 0,75 s. O nome é o segundo da partida.
 - `run.json`, `summary.json` e `resumo.txt`: resultado, duração, tempo em cada estado, trechos parados, perdas de vida
   e o que havia por perto.
