@@ -6,6 +6,7 @@ import pytest
 
 from src.config import load_config
 from src.fsm.micro import MicroFSM
+from src.fsm.states import MicroState
 from src.input.controller import InputController
 from src.vision.floor import EXIT_GATE, FLOOR, SPIKES, WALL, FloorReader, load_segmenter
 from src.vision.hud import HudState
@@ -56,8 +57,8 @@ def _fsm(segmenter: FakeSegmenter | None) -> MicroFSM:
     controller = InputController(config["controls"], dry_run=True)
     return MicroFSM(config, NoDetections(), controller, floor_segmenter=segmenter)  # type: ignore[arg-type]
 
-HUD = HudState(1.0, 1.0, 0.0, False)
 
+HUD = HudState(1.0, 1.0, 0.0, False)
 BUSY_FRAME = np.random.default_rng(0).integers(0, 255, (720, 1280, 3), np.uint8)
 
 
@@ -240,6 +241,20 @@ def test_plates_just_beyond_the_border_are_still_a_hazard() -> None:
     _, grid = _grid(_classes())
     VisualNavigator.mark_hazards(grid, [(800, 30, 848, 70)], SIZE)
     assert grid.hazard[4, 41] and not grid.hazard[4, 30] and not grid.hazard[5, 41]
+
+
+def test_waiting_for_spikes_does_not_flood_the_log(caplog) -> None:
+    fsm = _fsm(None)
+    trail = fsm.odometry.memory.trail
+    fsm._explored_at = 100.0
+    caplog.set_level("INFO")
+    trail.target, trail.remaining = (0, True), 62.0
+    fsm._check_backtrack(100.0)
+    fsm._walk = lambda direction, now: setattr(fsm, "state", MicroState.WAIT_SPIKES) or False
+    fsm.navigator.plan_explore = lambda *args, **kwargs: None
+    for _ in range(20):
+        fsm.step(BUSY_FRAME, HUD)
+    assert sum("Voltando" in record.message for record in caplog.records) <= 2
 
 
 def test_crossing_survives_a_short_loss_of_the_path() -> None:

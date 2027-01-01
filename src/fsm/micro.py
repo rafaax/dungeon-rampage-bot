@@ -432,7 +432,8 @@ class MicroFSM:
         moving = self._walk((sx, sy), now)
         if self.state == MicroState.WAIT_SPIKES:
             self._chasing_seconds = 0.0  # esperar não é falta de progresso
-            self._backtrack = (None, 0.0, now)
+            trail = self.odometry.memory.trail
+            self._backtrack = (trail.target, trail.remaining, now)
         self._check_backtrack(now)
         stuck = self._check_stuck(shift, moving, (sx, sy))
         stalled = self._spike_wait_expired(now) or self._exploration_stalled(now)
