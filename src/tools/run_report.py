@@ -33,6 +33,7 @@ MAX_GAP_SECONDS = 1.0
 # Perda de vida: queda mínima e quanto tempo sem cair separa uma perda da outra
 HP_DROP, HP_QUIET_SECONDS = 0.03, 1.5
 HP_WINDOW = 5  # mediana em frames, contra leituras erradas isoladas
+EMPTY_HP = 0.04  # o fim da barra fica atrás do retrato, e vazia ela é lida como 3%
 # Derrota: as perdas dos últimos segundos decidem a causa
 DEATH_SECONDS = 15.0
 ENEMY_RADIUS = 250
@@ -124,7 +125,7 @@ def _smooth(values: list[float]) -> list[float]:
 def _until_death(hp: list[float]) -> int:
     """Quantos frames vieram antes de a vida zerar. Caído, ele fica parado, mas isso não é travamento."""
     end = len(hp)
-    while end > 0 and hp[end - 1] <= 0.02:
+    while end > 0 and hp[end - 1] <= EMPTY_HP:
         end -= 1
     return end
 

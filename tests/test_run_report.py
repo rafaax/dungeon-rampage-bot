@@ -109,7 +109,7 @@ def test_duas_perdas_separadas_com_cura_no_meio() -> None:
 def test_causa_da_derrota_e_a_maior_perda_do_fim() -> None:
     run = Run().add(1, 150).add(1, 150, fire=[[-35, -100, 35, 170]]).add(20, 150, hp=0.3)  # antiga, não decide
     run.add(1, 150, hp=0.3, enemies=[[100, 0, 0.9, 1]], state="COMBAT")
-    summary = run.add(0.5, 150, hp=0.1, enemies=[[90, 0, 0.9, 1]], state="COMBAT").add(6, hp=0.0).summary(DEFEAT)
+    summary = run.add(0.5, 150, hp=0.1, enemies=[[90, 0, 0.9, 1]], state="COMBAT").add(6, hp=0.032).summary(DEFEAT)
     assert summary["death"]["cause"] == "inimigos" and summary["death"]["enemies"] == 1
     assert summary["death"]["t"] == pytest.approx(23.5, abs=0.2)
     assert causes(summary) == []  # caído no chão não é travamento
