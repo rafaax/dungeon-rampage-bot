@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import heapq
 import math
@@ -124,6 +124,9 @@ class VisualNavigator:
     HOLD_GOAL_FRAMES = 5
     # A grade fica na altura do centro da tela, que é o tronco. Os pés pisam este tanto abaixo (de 720 px).
     FEET_BELOW = 25
+    # Folga acima e abaixo de uma peça quebrável, em pixels de uma tela 1280x720: o contorno, a sombra e o erro do
+    # modelo de chão. Menor que isto, sobra uma linha de parede que fecha a passagem.
+    PIECE_MARGIN = 18
     SPIKE_TIPS = 24
     # Frames sem caminho até o outro lado dos espinhos antes de desistir de atravessar
     MAX_CROSSING_LOST = 10
@@ -537,6 +540,85 @@ class VisualNavigator:
             return None
         return path
 
+    def without(self, grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], feet: bool) -> NavGrid:
+        """A mesma grade como se as peças quebráveis destas áreas (em pixels de 1280x720) não existissem.
+
+        Passar por onde elas estão sai caro, para preferir o vão já aberto. feet indica a grade do modelo de chão.
+        """
+        pieces = self._piece_cells(grid, boxes, feet)
+        walls = grid.walls & ~pieces
+        first_row, last_row = self._playable_rows(grid)
+        hud = np.ones(walls.shape, dtype=bool)
+        hud[first_row : last_row + 1] = False
+        openness = cv2.distanceTransform((~walls | hud).astype(np.uint8), cv2.DIST_L2, 3)
+        solid = self._solid_walls(grid) & ~pieces
+
+        def inflated(layer: np.ndarray) -> np.ndarray:
+            blocked = cv2.dilate((layer & ~hud).astype(np.uint8), self._inflate_kernel) > 0
+            blocked |= hud
+            blocked[grid.start[1], grid.start[0]] = False
+            return blocked
+
+        return replace(
+            grid,
+            walls=walls,
+            blocked=inflated(walls),
+            blocked_solid=inflated(solid),
+            openness=openness,
+            loose=pieces & grid.walls if grid.loose is None else (grid.loose | pieces) & grid.walls,
+        )
+
+    def _piece_cells(self, grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], feet: bool) -> np.ndarray:
+        """Células das peças. Na vertical sobra folga, para não restar uma linha de contorno; dos lados não, para
+        não abrir a parede em que a última peça encosta."""
+        cells = np.zeros(grid.blocked.shape, dtype=bool)
+        for box in boxes:
+            x1, y1, x2, y2 = self.piece_area(box, feet)
+            top = max(0, int((y1 - self.PIECE_MARGIN) * grid.rows / VIEW_H))
+            bottom = max(0, math.ceil((y2 + self.PIECE_MARGIN) * grid.rows / VIEW_H))
+            left, right = (max(0, round(x * grid.cols / VIEW_W)) for x in (x1, x2))
+            cells[top:bottom, left:right] = True
+        return cells
+
+    def piece_area(self, box: tuple[int, int, int, int], feet: bool) -> tuple[int, int, int, int]:
+        """Área da peça na altura da grade, que é a do tronco do personagem quando vem do modelo de chão."""
+        rise = self.FEET_BELOW if feet else 0
+        return box[0], box[1] - rise, box[2], box[3] - rise
+
+    def find_breach(
+        self,
+        grid: NavGrid,
+        boxes: Sequence[tuple[int, int, int, int]],
+        feet: bool,
+        memory: ExplorationMemory,
+        min_distance: float = 7.0,
+    ) -> tuple[float, float] | None:
+        """Área nunca vista que só se alcança quebrando estas peças, em posição relativa ao personagem.
+
+        None se elas não fecham nada: a maioria é enfeite encostado em uma parede.
+        """
+        if not boxes:
+            return None
+        # A camada mais permissiva: se há uma passagem, mesmo estreita, não é preciso quebrar nada
+        solid = self._solid_walls(grid).copy()
+        solid[grid.start[1], grid.start[0]] = False
+        reachable = self._reachable_from(solid, grid.start)
+        opened = self.without(grid, boxes, feet)
+        assert opened.blocked_solid is not None
+        ys, xs, dist = self._far_cells(grid, opened.blocked_solid, min_distance)
+        # O lugar da própria peça não conta: retirar um enfeite sempre libera o chão embaixo dele. Na borda da tela
+        # conta, porque o que vem depois ainda não está à vista. Quem chama confere de novo ao chegar perto.
+        pieces = cv2.dilate(self._piece_cells(grid, boxes, feet).astype(np.uint8), self._inflate_kernel) > 0
+        outside = ~pieces[ys, xs] | self._on_border(grid, xs, ys)
+        new = ~reachable[ys, xs] & outside & ~memory.was_seen(*self._beyond(grid, xs, ys))
+        if not new.any():
+            return None
+        xs, ys, dist = xs[new], ys[new], dist[new]
+        score = np.minimum(opened.openness[ys, xs], 3.0) + self._on_border(grid, xs, ys) - dist / grid.rows
+        best = int(np.argmax(score))
+        x, y = self.cell_offset(grid, int(xs[best]), int(ys[best]))
+        return float(x), float(y)
+
     @staticmethod
     def _solid_walls(grid: NavGrid) -> np.ndarray:
         """Paredes sem contar os obstáculos soltos."""
@@ -778,13 +860,19 @@ class VisualNavigator:
         O raio que conta como visitado cobre quase toda a altura visível. Sem isto, um corredor que
         continua para baixo seria dado por explorado antes de alguém ver aonde ele leva.
         """
+        x, y = self.cell_offset(grid, xs, ys)
+        beyond_x, beyond_y = self._beyond(grid, xs, ys)
+        new = memory.visits_at(beyond_x, beyond_y) == 0
+        return np.where(new, beyond_x, x), np.where(new, beyond_y, y)
+
+    def _beyond(self, grid: NavGrid, xs: np.ndarray, ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Posição de cada célula relativa ao personagem. Na borda da tela, a do que vem depois dela."""
         x, y = (np.asarray(v, dtype=np.float64) for v in self.cell_offset(grid, xs, ys))
         first_row, last_row = self._playable_rows(grid)
         step = self.BEYOND_BORDER
         beyond_x = x + step * ((xs == grid.cols - 1).astype(int) - (xs == 0))
         beyond_y = y + step * ((ys == last_row).astype(int) - (ys == first_row))
-        new = memory.visits_at(beyond_x, beyond_y) == 0
-        return np.where(new, beyond_x, x), np.where(new, beyond_y, y)
+        return beyond_x, beyond_y
 
     def _far_cells(
         self, grid: NavGrid, blocked: np.ndarray, min_distance: float

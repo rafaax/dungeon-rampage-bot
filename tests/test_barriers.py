@@ -8,6 +8,7 @@ import pytest
 
 from src.vision.barriers import BarrierTracker
 from src.vision.floor import FLOOR, WALL
+from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory
 from src.vision.screens import ScreenDetector
 from tests.scenes import camera_view, make_floor, make_masonry, make_world
@@ -24,7 +25,7 @@ def screens() -> ScreenDetector:
 
 
 class World:
-    """Corredor com caixotes. Faz o papel da tela."""
+    """Corredor com caixotes. Faz o papel da tela e do modelo de chão."""
 
     def __init__(self, corridor: tuple[int, int, int, int]) -> None:
         self.image = make_masonry()
@@ -41,6 +42,10 @@ class World:
         area = np.s_[CENTER + y - 24 : CENTER + y + 24, CENTER + x - 20 : CENTER + x + 20]
         self.classes[area] = WALL
         self.image[area] = CRATE
+
+    def predict(self, frame: np.ndarray) -> np.ndarray:
+        strip = camera_view(self.classes, 0, 0)[80:640]
+        return cv2.resize(strip, (320, 144), interpolation=cv2.INTER_NEAREST)
 
     def view(self) -> np.ndarray:
         frame = camera_view(self.image, 0, 0)
@@ -61,6 +66,18 @@ def test_reconhece_as_fileiras_das_partidas_reais(
     tracker = BarrierTracker(screens)
     tracker.search(frame, ExplorationMemory())
     assert 5 * rows - 1 <= len(tracker.pieces) <= 5 * rows  # o último pode estar atrás do muro
+
+
+def test_ignora_enfeite_encostado_na_parede(screens: ScreenDetector) -> None:
+    world = World((-300, -200, 300, 200))  # sala fechada, com a fileira colada no muro de cima
+    for x in (-80, -40, 0, 40):
+        world.add_crate(x, -176)
+    memory, tracker, navigator = ExplorationMemory(), BarrierTracker(screens), VisualNavigator()
+    frame = world.view()
+    tracker.search(frame, memory)
+    assert len(tracker.pieces) == 4
+    _, grid = navigator.grid_for(frame, [], [], [], world.predict(frame))
+    assert navigator.find_breach(grid, [p.box(memory) for p in tracker.pieces], True, memory) is None
 
 
 def test_peca_que_some_da_tela_e_esquecida(screens: ScreenDetector) -> None:
