@@ -10,6 +10,7 @@ from src.capture.screen import ScreenCapture
 from src.config import load_config
 from src.fsm.macro import MacroFSM
 from src.input.controller import InputController
+from src.tools.run_recorder import RunRecorder
 from src.vision.detector import ObjectDetector
 from src.vision.floor import load_segmenter
 from src.vision.hud import HudReader
@@ -72,6 +73,8 @@ def main() -> None:
     hud_reader = HudReader(config["hud_rois"])
     object_detector = ObjectDetector(root / "models" / "best.pt")
     controller = InputController(config["controls"], dry_run=args.dry_run, window=capture, stop_event=stop_event)
+    mode_label = "DRY-RUN" if args.dry_run else ("MACRO-ONLY" if args.macro_only else "COMPLETO")
+    recorder = RunRecorder(**(config.get("run_recorder") or {}), mode=mode_label.lower())
     macro_fsm = MacroFSM(
         config,
         screen_detector,
@@ -80,10 +83,10 @@ def main() -> None:
         controller,
         macro_only=args.macro_only,
         floor_segmenter=load_segmenter(config, root),
+        recorder=recorder,
     )
 
     frame_interval = 1.0 / max(1, config["loop"]["target_fps"])
-    mode_label = "DRY-RUN" if args.dry_run else ("MACRO-ONLY" if args.macro_only else "COMPLETO")
     logger.info("Bot iniciado [%s]. Pressione %s para parar imediatamente.", mode_label, kill_key.upper())
 
     try:
@@ -109,6 +112,7 @@ def main() -> None:
         controller.release_all()
         capture.close()
         listener.stop()
+        recorder.close()  # por último: espera o disco, com as teclas já soltas
         logger.info("Bot encerrado com segurança.")
 
 

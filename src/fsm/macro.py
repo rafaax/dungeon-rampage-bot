@@ -7,6 +7,7 @@ from src.capture.screen import WindowRegion
 from src.fsm.micro import MicroFSM
 from src.fsm.states import MacroState, SessionMetrics
 from src.input.controller import InputController
+from src.tools.run_recorder import RunRecorder
 from src.vision.detector import ObjectDetector
 from src.vision.floor import Segmenter
 from src.vision.hud import HudReader
@@ -27,14 +28,21 @@ class MacroFSM:
         controller: InputController,
         macro_only: bool = False,
         floor_segmenter: Segmenter | None = None,
+        recorder: RunRecorder | None = None,
     ) -> None:
         self.config = config
         self.screen_detector = screen_detector
         self.hud_reader = hud_reader
         self.controller = controller
         self.macro_only = macro_only
+        self.recorder = recorder or RunRecorder(enabled=False)
         self.micro = MicroFSM(
-            config, object_detector, controller, screen_detector=screen_detector, floor_segmenter=floor_segmenter
+            config,
+            object_detector,
+            controller,
+            screen_detector=screen_detector,
+            floor_segmenter=floor_segmenter,
+            recorder=self.recorder,
         )
 
         prog = config["progression"]
@@ -56,6 +64,7 @@ class MacroFSM:
 
     def step(self, frame: np.ndarray, region: WindowRegion) -> GameScreen:
         screen = self.screen_detector.detect_screen(frame)
+        self.recorder.before_step(screen, self.dungeon_nodes[self.metrics.dungeon_index]["name"])
 
         if screen == GameScreen.TOWN:
             self._handle_town(frame, region)
@@ -70,6 +79,7 @@ class MacroFSM:
         elif screen == GameScreen.IN_DUNGEON:
             self._handle_in_dungeon(frame)
 
+        self.recorder.after_step(screen)
         return screen
 
     def _handle_town(self, frame: np.ndarray, region: WindowRegion) -> None:
@@ -218,6 +228,7 @@ class MacroFSM:
         if self.metrics.farming_mode:
             logger.info("VICTORY (modo farm) -> pressionando ESC para voltar e repetir a mesma dungeon")
             self.controller.press("esc")
+            self.recorder.expect_run()
             self._set_cooldown(1.5)
         else:
             next_index = min(self.metrics.dungeon_index + 1, len(self.dungeon_nodes) - 1)
@@ -229,4 +240,5 @@ class MacroFSM:
             # Clique recusado é repetido depois: avançar o índice aqui pularia uma fase
             if self.controller.click_pixel(region, continue_btn[0], continue_btn[1]):
                 self.metrics.dungeon_index = next_index
+                self.recorder.expect_run()
             self._set_cooldown(2.0)

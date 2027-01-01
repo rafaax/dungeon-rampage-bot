@@ -79,3 +79,11 @@ frame_collector:
   interval_seconds: 5.0
   min_distance: 200 # só guarda outra depois de andar isto, em pixels de uma tela 1280x720
   max_files: 1500 # ao chegar aqui, para de guardar em vez de apagar as antigas
+
+# Gravação de cada partida em logs/runs/, para diagnóstico: log, decisão de cada frame, imagens limpas e resumo.
+# Veja a tabela com: python -m src.tools.run_report
+run_recorder:
+  enabled: true
+  image_interval_seconds: 0.75
+  jpeg_quality: 80
+  max_images_mb: 3000 # ao passar disto, apaga as imagens das partidas mais antigas. Os dados e logs ficam.

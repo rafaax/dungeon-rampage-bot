@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import logging
 import math
 import time
+from time import perf_counter
 from typing import Any
 import cv2
 import numpy as np
@@ -9,6 +10,7 @@ import numpy as np
 from src.fsm.states import MicroState
 from src.input.controller import InputController
 from src.tools.frame_collector import FrameCollector
+from src.tools.run_recorder import RunRecorder
 from src.tools.stuck_recorder import StuckRecorder, StuckSnapshot
 from src.vision.decoys import DecoyFilter
 from src.vision.detector import Detection, ObjectDetector
@@ -105,6 +107,7 @@ class MicroFSM:
         controller: InputController,
         screen_detector: ScreenDetector | None = None,
         floor_segmenter: Segmenter | None = None,
+        recorder: RunRecorder | None = None,
     ) -> None:
         combat_cfg = config["combat"]
         self.retreat_hp_threshold: float = combat_cfg["retreat_hp_threshold"]
@@ -133,6 +136,7 @@ class MicroFSM:
         )
         self.stuck_recorder = StuckRecorder(**(config.get("stuck_recorder") or {}))
         self.frame_collector = FrameCollector(**(config.get("frame_collector") or {}))
+        self.recorder = recorder or RunRecorder(enabled=False)
 
         self.reset_run()
 
@@ -184,10 +188,12 @@ class MicroFSM:
         self._unstuck_back_until: float = 0.0
         self._unstuck_back_dir: tuple[float, float] = (-1.0, 0.0)
         self._unstuck_alt_dir: tuple[float, float] = (0.0, -1.0)
+        self._floor_seen: bool = False  # a grade do frame atual veio do modelo de chão
         self._path: NavPath | None = None  # caminho A* seguido no frame atual
         self._route: np.ndarray | None = None  # o do frame anterior, em pontos do mapa
 
     def step(self, frame: np.ndarray, hud: HudState) -> None:
+        began = perf_counter()
         if frame.shape[1] > VIEW_W:
             # Uma redução só, aqui, em vez de cada busca de template reduzir a tela cheia de novo
             frame = cv2.resize(frame, (VIEW_W, VIEW_H), interpolation=cv2.INTER_AREA)
@@ -217,7 +223,8 @@ class MicroFSM:
         self.fire.update(frame, memory)
         mask, grid = self._build_grid(frame, detections)
         rays = self.navigator.scan(mask)
-        self.navigator.mark_danger(grid, self.fire.lanes(memory), (VIEW_W, VIEW_H))
+        fire_lanes = self.fire.lanes(memory)
+        self.navigator.mark_danger(grid, fire_lanes, (VIEW_W, VIEW_H))
         self.navigator.mark_bumps(grid, [(x - memory.world_x, y - memory.world_y) for x, y in memory.bumps])
         if self._route is not None:
             self.navigator.mark_route(grid, self._route - (memory.world_x, memory.world_y))
@@ -246,12 +253,22 @@ class MicroFSM:
         )
         stuck = self.stuck_recorder.observe(snapshot, now) is not None
         self.frame_collector.observe(snapshot, now, stuck=stuck)
+        self.recorder.observe(
+            snapshot,
+            now,
+            enemies=enemies,
+            traps=self.spikes.traps,
+            fire_lanes=fire_lanes,
+            floor_model=self._floor_seen,
+            step_ms=(perf_counter() - began) * 1000,
+        )
 
     def _build_grid(self, frame: np.ndarray, detections: list[Detection]) -> tuple[np.ndarray, NavGrid]:
         """Grade do frame pelo modelo de chão ou, sem ele, pelos contornos do cenário."""
         memory = self.odometry.memory
         passages = self.passages.update(frame, memory)
         classes = self.floor.read(frame, (memory.world_x, memory.world_y))
+        self._floor_seen = classes is not None
         if classes is not None:
             self.spikes.complete_rows(classes, memory)
         plates = self.spikes.boxes(frame, memory)
