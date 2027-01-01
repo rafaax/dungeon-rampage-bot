@@ -15,6 +15,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `hud.py`: leitura de HP, Mana, barra de Rampage (HSV) e Nível/XP.
   - `detector.py`: detecção de inimigos, loot e obstáculos via YOLO.
   - `navigator.py`: grade 2D de obstáculos e caminho A* local até o alvo ou a saída, com 8 raios como reserva.
+  - `floor.py` e `floor_segmenter.py`: modelo que reconhece o chão andável. Sem ele, o `navigator.py` usa os contornos do cenário.
   - `odometry.py`: posição do personagem no mapa pelo deslocamento da câmera e memória das áreas visitadas na fase.
   - `passages.py`: reconhecimento de pontes de madeira, arcos e portões da coroa, que a máscara de obstáculos confundiria com parede.
   - `spikes.py`: armadilhas de espinhos, atravessadas só com os espinhos recolhidos.
@@ -109,6 +110,22 @@ do momento. Ao chegar a 1500 imagens, a coleta para. Os limites ficam na seção
 `config/settings.yaml`.
 
 As imagens mostram o nome do personagem e podem mostrar o chat e avisos de amigos: confira antes de publicá-las.
+
+## Modelo do chão
+
+O modelo diz ao bot onde dá para pisar e fica em `models/floor.pt`, fora do git. Foi treinado só com a Knight
+Fortress. Para desligá-lo e voltar à grade de contornos, use `floor_model.enabled: false` em `config/settings.yaml`.
+
+Para melhorá-lo com partidas novas:
+
+```powershell
+python -m src.tools.floor_dataset --redo                      # escolhe imagens e gera rascunhos; não apaga correções
+python -m src.tools.floor_annotator --only knight_fortress    # corrige os rascunhos em uma janela local
+python -m src.tools.train_floor                               # compara com a grade por partida e treina
+```
+
+As imagens e máscaras ficam em `dataset/floor_seg/`. A comparação usa só máscaras corrigidas e sempre testa em
+partidas que ficaram fora do treino.
 
 ## Testes
 
