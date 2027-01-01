@@ -4,6 +4,7 @@ O contorno da placa é tão forte quanto o de um muro, e uma fileira delas fecha
 Aqui a placa conta como chão, e quem impede o passo com os espinhos para cima é o blocks().
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
 from typing import Protocol
@@ -35,6 +36,11 @@ class SpikeTrap:
     saw_it_lower: bool = False  # a sequência atual começou com os espinhos descendo à vista
     misses: int = 0
     deduced: bool = False  # só o modelo de chão a vê, encostada em outra que o template reconhece
+
+    @property
+    def ever_down(self) -> bool:
+        """Já foi vista recolhida alguma vez?"""
+        return self.down_since > -math.inf
 
 
 class SpikeTracker:
@@ -88,6 +94,12 @@ class SpikeTracker:
         self.traps: list[SpikeTrap] = []
         self._frames_to_search = 0
         self._crossing_until = -math.inf  # travessia já liberada até este instante
+        # Placas de um cercado que não abre jogando solo: são parede, e não algo que valha esperar
+        self._sealed: Callable[[float, float], bool] = lambda x, y: False
+
+    def seal(self, sealed: Callable[[float, float], bool]) -> None:
+        """Deixa de tratar como armadilha, até o fim da fase, as placas nestes pontos do mapa."""
+        self._sealed = sealed
 
     def update(self, frame: np.ndarray, memory: ExplorationMemory, now: float) -> None:
         if self._matcher is None:
@@ -113,7 +125,7 @@ class SpikeTracker:
                 up_now.add(id(trap))
         # As placas encostadas mudam juntas (68 pares em prints reais, nenhum diferente). De perto, o nome e o
         # corpo encobrem as da frente, e vale o que se lê nas outras. Uma só levantada basta para todas.
-        for group in self._groups():
+        for group in self.groups():
             read = {id(trap) for trap in group}
             if read & up_now:
                 for trap in group:
@@ -126,7 +138,7 @@ class SpikeTracker:
                         trap.saw_it_lower = now - trap.up_at <= self.LOWERING_SECONDS
                     trap.down_at = now
 
-    def _groups(self) -> list[list[SpikeTrap]]:
+    def groups(self) -> list[list[SpikeTrap]]:
         """Placas separadas em grupos de encostadas."""
         groups, left = [], list(self.traps)
         while left:
@@ -177,6 +189,10 @@ class SpikeTracker:
             return None
         return float((classes[int(top) : math.ceil(bottom), int(left) : math.ceil(right)] == SPIKES).mean())
 
+    def _active(self) -> list[SpikeTrap]:
+        """Placas que valem como armadilha, sem as de um cercado."""
+        return [trap for trap in self.traps if not self._sealed(trap.x, trap.y)]
+
     def _forget_missing(self) -> None:
         self.traps = [trap for trap in self.traps if trap.misses < self.MAX_MISSES]
 
@@ -186,7 +202,7 @@ class SpikeTracker:
         scale_x, scale_y = w / VIEW_W, h / VIEW_H
         above = self.HALF_H + (2 * self.UP_OFFSET if spikes else 0)
         found = []
-        for trap in self.traps:
+        for trap in self._active():
             x, y = VIEW_W / 2 + trap.x - memory.world_x, VIEW_H / 2 + trap.y - memory.world_y
             if -self.HALF_W < x < VIEW_W + self.HALF_W and -self.HALF_H < y < VIEW_H + self.HALF_H:
                 found.append((
@@ -201,15 +217,16 @@ class SpikeTracker:
         Quem já está em cima de uma placa nunca é parado: o lugar mais perigoso para esperar é ali.
         """
         norm = math.hypot(*direction)
-        if norm == 0 or not self.traps:
+        traps = self._active()
+        if norm == 0 or not traps:
             return None
         ux, uy = direction[0] / norm, direction[1] / norm
         feet_x, feet_y = memory.world_x, memory.world_y + self.FEET_Y
-        if any(self._touches(trap, feet_x, feet_y) for trap in self.traps):
+        if any(self._touches(trap, feet_x, feet_y) for trap in traps):
             return None
         for distance in range(0, self._by_direction(uy, self.STOP_DISTANCE, self.STOP_DISTANCE_UP) + 1, 6):
             x, y = feet_x + ux * distance, feet_y + uy * distance
-            for trap in self.traps:
+            for trap in traps:
                 if self._touches(trap, x, y) and not self._can_cross(trap, now):
                     return float(distance)
         return None
