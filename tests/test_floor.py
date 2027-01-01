@@ -1,8 +1,17 @@
+import math
+
 import cv2
 import numpy as np
 import pytest
 
-from src.vision.floor import FLOOR, WALL, FloorReader, load_segmenter
+from src.config import load_config
+from src.fsm.micro import MicroFSM
+from src.input.controller import InputController
+from src.vision.floor import EXIT_GATE, FLOOR, SPIKES, WALL, FloorReader, load_segmenter
+from src.vision.hud import HudState
+from src.vision.navigator import VisualNavigator
+
+SIZE = (1280, 720)
 
 
 class FakeSegmenter:
@@ -21,6 +30,11 @@ class BrokenSegmenter(FakeSegmenter):
         raise RuntimeError("sem memória na GPU")
 
 
+class NoDetections:
+    def detect(self, frame: np.ndarray) -> list:
+        return []
+
+
 def _classes(*areas: tuple[tuple[int, int, int, int], int], base: int = FLOOR) -> np.ndarray:
     """Classes da faixa jogável, com áreas em pixels da tela 1280x720."""
     screen = np.full((720, 1280), base, np.uint8)
@@ -28,7 +42,66 @@ def _classes(*areas: tuple[tuple[int, int, int, int], int], base: int = FLOOR) -
         screen[y1:y2, x1:x2] = value
     return cv2.resize(screen[80:640], (320, 144), interpolation=cv2.INTER_NEAREST)
 
+
+def _grid(classes: np.ndarray, passages=()):
+    navigator = VisualNavigator()
+    return navigator, navigator.build_grid(navigator.build_floor_mask(classes, SIZE, passages))
+
+
+def _fsm(segmenter: FakeSegmenter | None) -> MicroFSM:
+    config = load_config()
+    config["stuck_recorder"]["enabled"] = config["frame_collector"]["enabled"] = False
+    controller = InputController(config["controls"], dry_run=True)
+    return MicroFSM(config, NoDetections(), controller, floor_segmenter=segmenter)  # type: ignore[arg-type]
+
+HUD = HudState(1.0, 1.0, 0.0, False)
+
 BUSY_FRAME = np.random.default_rng(0).integers(0, 255, (720, 1280, 3), np.uint8)
+
+
+def test_wall_from_the_model_blocks_the_path() -> None:
+    navigator, grid = _grid(_classes(((800, 80, 860, 640), WALL)))
+    assert navigator.plan_to(grid, (0.9, 0.5)) is None
+    assert navigator.plan_to(grid, (0.1, 0.5)) is not None
+
+
+def test_grid_is_raised_from_the_feet_to_the_torso() -> None:
+    """Um muro que começa logo abaixo dos pés não pode subir até o personagem nem se afastar dele."""
+    _, grid = _grid(_classes(((0, 465, 1280, 640), WALL)))
+    rows = np.nonzero(grid.walls[4:32, 10])[0] + 4
+    assert rows[0] == (465 - 25) // 20
+
+
+def test_specks_are_ignored_and_pillars_are_not() -> None:
+    _, grid = _grid(_classes(((300, 300, 312, 308), WALL), ((900, 300, 960, 400), WALL)))
+    assert not grid.walls[:, 14:17][5:30].any()
+    assert grid.walls[15, 46]
+
+
+def test_exit_gate_is_a_wall_for_exploration() -> None:
+    _, grid = _grid(_classes(((800, 200, 1000, 300), EXIT_GATE)))
+    assert grid.walls[11, 45]
+
+
+def test_passages_stay_open_over_the_model() -> None:
+    wall = ((800, 80, 860, 640), WALL)
+    navigator, grid = _grid(_classes(wall), passages=[(780, 300, 880, 420)])
+    assert navigator.plan_to(grid, (0.9, 0.5)) is not None
+
+
+def test_spikes_seen_only_by_the_model_are_hazards() -> None:
+    navigator, grid = _grid(_classes(((800, 300, 900, 400), SPIKES)))
+    navigator.mark_spike_cells(grid, _classes(((800, 300, 900, 400), SPIKES)))
+    assert grid.hazard[15, 42] and not grid.walls[15, 42]
+    assert not grid.hazard[15, 30]
+
+
+def test_known_plates_are_raised_with_the_floor() -> None:
+    navigator = VisualNavigator()
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    _, grid = navigator.grid_for(frame, [], [], [(800, 300, 848, 340)], _classes())
+    rows = np.nonzero(grid.hazard[:, 41])[0]
+    assert rows[0] == (300 - 25) // 20 and rows[-1] < 340 // 20
 
 
 def test_reader_rejects_a_frame_without_floor_at_the_feet() -> None:
@@ -58,6 +131,14 @@ def test_reader_does_not_reuse_a_reading_after_reset() -> None:
     assert segmenter.calls == 2
 
 
+def test_feet_hidden_by_the_wall_below_still_reach_the_floor() -> None:
+    classes = _classes(((0, 340, 1280, 640), WALL))
+    assert FloorReader(FakeSegmenter(classes)).read(BUSY_FRAME) is not None
+    navigator, grid = _grid(classes)
+    assert navigator.plan_to(grid, (0.5, 0.2)) is not None
+    assert navigator.plan_to(grid, (0.5, 0.8)) is None
+
+
 def test_reader_gives_up_after_an_error() -> None:
     segmenter = BrokenSegmenter(_classes())
     reader = FloorReader(segmenter)
@@ -73,3 +154,20 @@ def test_bot_runs_without_the_model(settings, tmp_path) -> None:
 def test_corrupted_model_does_not_stop_the_bot(tmp_path) -> None:
     (tmp_path / "floor.pt").write_bytes(b"lixo")
     assert load_segmenter({"floor_model": {"enabled": True, "path": "floor.pt"}}, tmp_path) is None
+
+
+def test_fsm_follows_the_model_instead_of_the_drawing() -> None:
+    """O desenho é só ruído, que os contornos leem como parede. O modelo diz que há chão até a direita."""
+    corridor = _classes(((560, 330, 1280, 460), FLOOR), base=WALL)
+    fsm = _fsm(FakeSegmenter(corridor))
+    fsm.step(BUSY_FRAME, HUD)
+    assert fsm.controller.direction[0] > 0.9 and math.isclose(fsm.controller.direction[1], 0.0, abs_tol=0.1)
+
+
+def test_fsm_uses_the_contours_when_the_model_is_lost() -> None:
+    lost = _fsm(FakeSegmenter(_classes(base=WALL)))
+    plain = _fsm(None)
+    for fsm in (lost, plain):
+        for _ in range(3):
+            fsm.step(BUSY_FRAME, HUD)
+    assert lost.controller.direction == plain.controller.direction

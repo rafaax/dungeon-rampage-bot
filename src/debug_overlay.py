@@ -20,6 +20,7 @@ from src.capture.screen import ScreenCapture
 from src.config import load_config
 from src.fsm.micro import SWITCH_CLEAR_RADIUS
 from src.vision.detector import Detection, ObjectDetector
+from src.vision.floor import FloorReader, load_segmenter
 from src.vision.hud import HudReader
 from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory, VisualOdometry
@@ -75,6 +76,7 @@ def annotate_frame(
     navigator: VisualNavigator | None = None,
     fps: float = 0.0,
     odometry: VisualOdometry | None = None,
+    floor: FloorReader | None = None,
 ) -> np.ndarray:
     canvas = frame.copy()
     screen = screen_detector.detect_screen(frame)
@@ -121,12 +123,13 @@ def annotate_frame(
         spikes = SpikeTracker(screen_detector)
         spikes.update(frame, position, now=0.0)
         passages = PassageTracker(screen_detector).update(frame, position, search_all=True)
-        passages += spikes.boxes(frame, position, spikes=True)
-        mask = navigator.build_obstacle_mask(frame, detections, wall_memory=wall_memory, passages=passages)
-        rays = navigator.scan(mask)
-        grid = navigator.build_grid(mask)
         traps = spikes.boxes(frame, position)
-        navigator.mark_hazards(grid, traps, (frame.shape[1], frame.shape[0]))
+        classes = floor.read(frame) if floor is not None else None
+        if classes is None:
+            passages += spikes.boxes(frame, position, spikes=True)
+        mask, grid = navigator.grid_for(frame, detections, passages, traps, classes, wall_memory)
+        rays = navigator.scan(mask)
+        status_lines.append(f"CHAO: {'contornos' if classes is None else 'modelo'}")
         h, w = canvas.shape[:2]
         draw_grid(canvas, grid, memory)
         draw_rays(canvas, rays)
@@ -190,6 +193,7 @@ def run_live(
     object_detector: ObjectDetector | None = None,
     navigator: VisualNavigator | None = None,
     choose_from_all: bool = False,
+    floor: FloorReader | None = None,
 ) -> None:
     win_cfg = config["window"]
     capture = ScreenCapture.from_config(win_cfg, target_fps=60, choose_from_all=choose_from_all)
@@ -214,7 +218,7 @@ def run_live(
             preview = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_LINEAR) if frame.shape[:2] != (720, 1280) else frame
             vis = annotate_frame(
                 preview, config, screen_detector, hud_reader,
-                object_detector=object_detector, navigator=navigator, fps=fps_smooth, odometry=odometry,
+                object_detector=object_detector, navigator=navigator, fps=fps_smooth, odometry=odometry, floor=floor,
             )
             cv2.imshow(win_name, vis)
 
@@ -235,6 +239,7 @@ def run_offline(
     hud_reader: HudReader,
     object_detector: ObjectDetector | None = None,
     navigator: VisualNavigator | None = None,
+    floor: FloorReader | None = None,
 ) -> None:
     frame = cv2.imread(str(image_path))
     if frame is None:
@@ -242,7 +247,7 @@ def run_offline(
 
     vis = annotate_frame(
         frame, config, screen_detector, hud_reader,
-        object_detector=object_detector, navigator=navigator, fps=0.0,
+        object_detector=object_detector, navigator=navigator, fps=0.0, floor=floor,
     )
     preview = cv2.resize(vis, (1280, 720), interpolation=cv2.INTER_AREA)
     cv2.imshow(f"Debug Offline - {image_path.name}", preview)
@@ -266,13 +271,14 @@ def main() -> None:
     hud_reader = HudReader(config["hud_rois"])
     object_detector = ObjectDetector(root / "models" / "best.pt")
     navigator = VisualNavigator()
+    floor = FloorReader(load_segmenter(config, root))
 
     if args.image:
-        run_offline(args.image, config, screen_detector, hud_reader, object_detector=object_detector, navigator=navigator)
+        run_offline(args.image, config, screen_detector, hud_reader, object_detector, navigator, floor)
     else:
         run_live(
             config, screen_detector, hud_reader,
-            object_detector=object_detector, navigator=navigator, choose_from_all=args.choose_window,
+            object_detector=object_detector, navigator=navigator, choose_from_all=args.choose_window, floor=floor,
         )
 
 

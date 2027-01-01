@@ -14,6 +14,7 @@ from src.vision.decoys import DecoyFilter
 from src.vision.detector import Detection, ObjectDetector
 from src.vision.exit_gate import ExitGate
 from src.vision.fire import FireTracker
+from src.vision.floor import FloorReader, Segmenter
 from src.vision.hud import HudState
 from src.vision.navigator import NavGrid, NavPath, RayResult, VisualNavigator
 from src.vision.odometry import VIEW_H, VIEW_W, CameraShift, VisualOdometry
@@ -103,6 +104,7 @@ class MicroFSM:
         detector: ObjectDetector,
         controller: InputController,
         screen_detector: ScreenDetector | None = None,
+        floor_segmenter: Segmenter | None = None,
     ) -> None:
         combat_cfg = config["combat"]
         self.retreat_hp_threshold: float = combat_cfg["retreat_hp_threshold"]
@@ -118,6 +120,7 @@ class MicroFSM:
         self.controller = controller
         self.screen_detector = screen_detector
         self.navigator = VisualNavigator()
+        self.floor = FloorReader(floor_segmenter)
         self.odometry = VisualOdometry()
         self.passages = PassageTracker(screen_detector)
         self.spikes = SpikeTracker(screen_detector)
@@ -139,6 +142,7 @@ class MicroFSM:
         self.passages.reset()
         self.spikes.reset()
         self.exit_gate.reset()
+        self.floor.reset()
         self.fire.reset()
         self.decoys.reset()
         self.stuck_detector.reset()
@@ -211,16 +215,10 @@ class MicroFSM:
         self.spikes.update(frame, memory, now)
         self.exit_gate.update(frame, memory)
         self.fire.update(frame, memory)
-        passages = self.passages.update(frame, memory) + self.spikes.boxes(frame, memory, spikes=True)
-        mask = self.navigator.build_obstacle_mask(
-            frame, detections, wall_memory=self.odometry.walls, passages=passages
-        )
+        mask, grid = self._build_grid(frame, detections)
         rays = self.navigator.scan(mask)
-        grid = self.navigator.build_grid(mask)
-        self.navigator.mark_hazards(grid, self.spikes.boxes(frame, memory), (w, frame.shape[0]))
         self.navigator.mark_danger(grid, self.fire.lanes(memory), (VIEW_W, VIEW_H))
         self.navigator.mark_bumps(grid, [(x - memory.world_x, y - memory.world_y) for x, y in memory.bumps])
-        self.navigator.mark_doubtful(grid, self.odometry.walls, detections, (w, frame.shape[0]))
         if self._route is not None:
             self.navigator.mark_route(grid, self._route - (memory.world_x, memory.world_y))
 
@@ -248,6 +246,19 @@ class MicroFSM:
         )
         stuck = self.stuck_recorder.observe(snapshot, now) is not None
         self.frame_collector.observe(snapshot, now, stuck=stuck)
+
+    def _build_grid(self, frame: np.ndarray, detections: list[Detection]) -> tuple[np.ndarray, NavGrid]:
+        """Grade do frame pelo modelo de chão ou, sem ele, pelos contornos do cenário."""
+        memory = self.odometry.memory
+        passages = self.passages.update(frame, memory)
+        classes = self.floor.read(frame, (memory.world_x, memory.world_y))
+        plates = self.spikes.boxes(frame, memory)
+        if classes is not None:
+            return self.navigator.grid_for(frame, detections, passages, plates, classes)
+        passages = passages + self.spikes.boxes(frame, memory, spikes=True)
+        mask, grid = self.navigator.grid_for(frame, detections, passages, plates, None, self.odometry.walls)
+        self.navigator.mark_doubtful(grid, self.odometry.walls, detections, (frame.shape[1], frame.shape[0]))
+        return mask, grid
 
     def _act(
         self,

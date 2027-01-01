@@ -56,6 +56,12 @@ combat:
   stuck_timeout_seconds: 0.55
   min_camera_shift: 0.35
 
+# Modelo que reconhece o chão andável (src/tools/train_floor.py), treinado só com a Knight Fortress. Desligado,
+# sem o arquivo ou em um frame que ele não entende, o bot usa a grade de contornos.
+floor_model:
+  enabled: true
+  path: "models/floor.pt"
+
 # Snapshot anotado em logs/stuck/ quando o bot fica preso, para diagnóstico
 stuck_recorder:
   enabled: true

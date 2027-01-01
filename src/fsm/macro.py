@@ -8,6 +8,7 @@ from src.fsm.micro import MicroFSM
 from src.fsm.states import MacroState, SessionMetrics
 from src.input.controller import InputController
 from src.vision.detector import ObjectDetector
+from src.vision.floor import Segmenter
 from src.vision.hud import HudReader
 from src.vision.screens import GameScreen, ScreenDetector
 
@@ -25,13 +26,16 @@ class MacroFSM:
         object_detector: ObjectDetector,
         controller: InputController,
         macro_only: bool = False,
+        floor_segmenter: Segmenter | None = None,
     ) -> None:
         self.config = config
         self.screen_detector = screen_detector
         self.hud_reader = hud_reader
         self.controller = controller
         self.macro_only = macro_only
-        self.micro = MicroFSM(config, object_detector, controller, screen_detector=screen_detector)
+        self.micro = MicroFSM(
+            config, object_detector, controller, screen_detector=screen_detector, floor_segmenter=floor_segmenter
+        )
 
         prog = config["progression"]
         self.dungeon_nodes: list[dict[str, Any]] = config["dungeons"]["nodes"]

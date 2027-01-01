@@ -11,6 +11,7 @@ from src.config import load_config
 from src.fsm.macro import MacroFSM
 from src.input.controller import InputController
 from src.vision.detector import ObjectDetector
+from src.vision.floor import load_segmenter
 from src.vision.hud import HudReader
 from src.vision.screens import ScreenDetector
 
@@ -78,6 +79,7 @@ def main() -> None:
         object_detector,
         controller,
         macro_only=args.macro_only,
+        floor_segmenter=load_segmenter(config, root),
     )
 
     frame_interval = 1.0 / max(1, config["loop"]["target_fps"])

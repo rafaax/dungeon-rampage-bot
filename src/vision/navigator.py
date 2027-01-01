@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from src.vision.detector import Detection
+from src.vision.floor import FLOOR, SPIKES
 from src.vision.odometry import VIEW_H, VIEW_W, ExplorationMemory
 from src.vision.wall_memory import WallMemory
 
@@ -121,6 +122,14 @@ class VisualNavigator:
     # Quanto depois da borda da tela fica o ponto que diz se uma saída leva a área nova
     BEYOND_BORDER = 60
     HOLD_GOAL_FRAMES = 5
+    # A grade fica na altura do centro da tela, que é o tronco. Os pés pisam este tanto abaixo (de 720 px).
+    FEET_BELOW = 25
+    SPIKE_TIPS = 24
+    # Falha do modelo de chão, menor que qualquer obstáculo de verdade (em pixels da imagem de trabalho)
+    MIN_WALL_AREA = 25
+    FEET_CLEAR = 5
+    # Encostado em um muro abaixo dele, os pés ficam atrás do desenho: até onde procurar o chão à vista
+    MAX_FEET_HIDDEN = 20
 
     def __init__(
         self,
@@ -228,6 +237,85 @@ class VisualNavigator:
         mask[int(self.HUD_BOTTOM * self.work_h) :, :] = 255
 
         return mask
+
+    def grid_for(
+        self,
+        frame: np.ndarray,
+        detections: Sequence[Detection],
+        passages: Sequence[tuple[int, int, int, int]],
+        plates: Sequence[tuple[int, int, int, int]],
+        classes: np.ndarray | None,
+        wall_memory: WallMemory | None = None,
+    ) -> tuple[np.ndarray, NavGrid]:
+        """Máscara e grade do frame, com os espinhos marcados: por classes, se houver, ou pelos contornos."""
+        height, width = frame.shape[:2]
+        if classes is None:
+            mask = self.build_obstacle_mask(frame, detections, wall_memory, passages)
+        else:
+            # As placas estão no chão, e a grade, na altura do tronco
+            rise = round(self.FEET_BELOW * height / VIEW_H)
+            plates = [(x1, max(0, y1 - rise), x2, max(0, y2 - rise)) for x1, y1, x2, y2 in plates]
+            # Levantados, os espinhos cobrem uma faixa acima da placa, que também é chão
+            tips = round(self.SPIKE_TIPS * height / VIEW_H)
+            free = [(x1, max(0, y1 - tips), x2, y2) for x1, y1, x2, y2 in plates]
+            mask = self.build_floor_mask(classes, (width, height), [*passages, *free])
+        grid = self.build_grid(mask)
+        self.mark_hazards(grid, plates, (width, height))
+        if classes is not None:
+            self.mark_spike_cells(grid, classes)
+        return mask, grid
+
+    def build_floor_mask(
+        self, classes: np.ndarray, frame_size: tuple[int, int], passages: Sequence[tuple[int, int, int, int]] = ()
+    ) -> np.ndarray:
+        """Mesma máscara do build_obstacle_mask, a partir das classes do modelo de chão na faixa jogável.
+
+        O modelo já vê o chão por baixo do personagem, do dragão, dos inimigos e do loot, então não precisa
+        da memória de paredes. O portão de saída conta como parede: quem vai até ele é o _go_to_exit.
+        """
+        top, bottom = int(self.HUD_TOP * self.work_h) + 1, int(self.HUD_BOTTOM * self.work_h)
+        walls = (~np.isin(classes, (FLOOR, SPIKES))).astype(np.uint8)
+        walls = cv2.resize(walls, (self.work_w, bottom - top), interpolation=cv2.INTER_NEAREST)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(walls, connectivity=8)
+        specks = stats[:, cv2.CC_STAT_AREA] < self.MIN_WALL_AREA
+        specks[0] = False
+        walls[specks[labels]] = 0
+
+        # Do chão para a altura do tronco. As últimas linhas repetem a borda, que é o que há de mais próximo.
+        rise = round(self.FEET_BELOW * self.work_h / VIEW_H)
+        walls = np.vstack([walls[rise:], np.repeat(walls[-1:], rise, axis=0)])
+        mask = np.zeros((self.work_h, self.work_w), dtype=np.uint8)
+        mask[top:bottom] = walls * self.WALL
+        self._mark_loose(mask)
+
+        scale_x, scale_y = self.work_w / frame_size[0], self.work_h / frame_size[1]
+        for x1, y1, x2, y2 in passages:
+            mask[int(y1 * scale_y) : math.ceil(y2 * scale_y), int(x1 * scale_x) : math.ceil(x2 * scale_x)] = 0
+        self._open_to_nearest_floor(mask)
+        mask[:top] = mask[bottom:] = self.WALL
+        return mask
+
+    def _open_to_nearest_floor(self, mask: np.ndarray) -> None:
+        """Libera o ponto onde o personagem está e, se ele cai em um muro, a ligação até o chão mais próximo."""
+        cx, cy = self.work_w // 2, self.work_h // 2
+        reach = self.MAX_FEET_HIDDEN
+        ys, xs = np.nonzero(mask[cy - reach : cy + reach + 1, cx - reach : cx + reach + 1] == 0)
+        mask[self._around_player(self.FEET_CLEAR, self.FEET_CLEAR, self.FEET_CLEAR)] = 0
+        if xs.size:
+            nearest = int(np.argmin(np.hypot(xs - reach, ys - reach)))
+            end = cx - reach + int(xs[nearest]), cy - reach + int(ys[nearest])
+            cv2.line(mask, (cx, cy), end, 0, 2 * self.FEET_CLEAR)
+
+    def mark_spike_cells(self, grid: NavGrid, classes: np.ndarray) -> None:
+        """Soma aos perigos os espinhos que o modelo viu e nenhum template reconheceu."""
+        first, last = self._playable_rows(grid)
+        rows = last - first + 1
+        spikes = cv2.resize((classes == SPIKES).astype(np.float32), (grid.cols, rows), interpolation=cv2.INTER_AREA)
+        cells = np.zeros(grid.blocked.shape, dtype=bool)
+        rise = round(self.FEET_BELOW * grid.rows / VIEW_H)
+        cells[first : last + 1 - rise] = spikes[rise:] >= 0.5
+        cells[grid.start[1], grid.start[0]] = False
+        grid.hazard = cells if grid.hazard is None else grid.hazard | cells
 
     def _pet_area(self, hsv: np.ndarray) -> np.ndarray:
         """Corpo inteiro do dragão pet, com o dorso marrom, o contorno e a barra de vida.
