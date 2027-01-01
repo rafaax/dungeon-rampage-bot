@@ -30,6 +30,13 @@ TEMPLATE_SEARCH_ROIS: dict[str, tuple[float, float, float, float]] = {
     "in_dungeon_hud": (0.04, 0.01, 0.15, 0.15),
 }
 
+# O jogo aumenta os botões em 10% com o mouse em cima, e não se sabe em qual dos dois estados cada template foi
+# recortado (o do BATTLE! da cidade foi com o mouse em cima). Estes são procurados nos dois tamanhos.
+HOVER_GROWTH = 1.1
+CLICKABLE = {
+    "town_battle_btn", "dungeon_confirm_battle", "friends_only_unchecked", "exit_to_town_btn", "victory_continue_btn",
+}
+
 
 class ScreenDetector:
     """Identifica a tela atual do jogo por template matching em resolução canônica."""
@@ -49,6 +56,7 @@ class ScreenDetector:
         )
         self.match_scale = match_scale
         self._templates: dict[str, np.ndarray] = {}
+        self._resized: dict[str, list[np.ndarray]] = {}  # os CLICKABLE nos outros tamanhos possíveis
         self._full_templates: dict[str, np.ndarray] = {}  # sem reduzir, para leituras locais precisas
         self._load_templates()
 
@@ -60,6 +68,11 @@ class ScreenDetector:
             if img is None:
                 continue
             self._full_templates[img_path.stem] = img
+            if img_path.stem in CLICKABLE:
+                self._resized[img_path.stem] = [
+                    cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                    for scale in (self.match_scale / HOVER_GROWTH, self.match_scale * HOVER_GROWTH)
+                ]
             if self.match_scale != 1.0:
                 new_w = max(1, int(img.shape[1] * self.match_scale))
                 new_h = max(1, int(img.shape[0] * self.match_scale))
@@ -100,15 +113,18 @@ class ScreenDetector:
             else:
                 search_area = frame
 
-        th, tw = template.shape[:2]
-        if search_area.shape[0] < th or search_area.shape[1] < tw:
-            return None
-
-        res = cv2.matchTemplate(search_area, template, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        best = None
+        for candidate in (template, *self._resized.get(name, ())):
+            if search_area.shape[0] < candidate.shape[0] or search_area.shape[1] < candidate.shape[1]:
+                continue
+            res = cv2.matchTemplate(search_area, candidate, cv2.TM_CCOEFF_NORMED)
+            _, score, _, location = cv2.minMaxLoc(res)
+            if best is None or score > best[0]:
+                best = score, location, candidate.shape[:2]
         min_score = self.threshold if threshold is None else threshold
-        if max_val < min_score:
+        if best is None or best[0] < min_score:
             return None
+        max_val, max_loc, (th, tw) = best
 
         px = int((rx1 + max_loc[0] + tw * anchor[0]) * scale_x)
         py = int((ry1 + max_loc[1] + th * anchor[1]) * scale_y)
