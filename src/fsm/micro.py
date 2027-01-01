@@ -252,6 +252,8 @@ class MicroFSM:
         memory = self.odometry.memory
         passages = self.passages.update(frame, memory)
         classes = self.floor.read(frame, (memory.world_x, memory.world_y))
+        if classes is not None:
+            self.spikes.complete_rows(classes, memory)
         plates = self.spikes.boxes(frame, memory)
         if classes is not None:
             return self.navigator.grid_for(frame, detections, passages, plates, classes)

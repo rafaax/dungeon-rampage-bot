@@ -10,6 +10,8 @@ from src.input.controller import InputController
 from src.vision.floor import EXIT_GATE, FLOOR, SPIKES, WALL, FloorReader, load_segmenter
 from src.vision.hud import HudState
 from src.vision.navigator import VisualNavigator
+from src.vision.odometry import ExplorationMemory
+from src.vision.spikes import SpikeTracker, SpikeTrap
 
 SIZE = (1280, 720)
 
@@ -171,3 +173,64 @@ def test_fsm_uses_the_contours_when_the_model_is_lost() -> None:
         for _ in range(3):
             fsm.step(BUSY_FRAME, HUD)
     assert lost.controller.direction == plain.controller.direction
+
+
+def _plates_on_screen(*centers: int) -> np.ndarray:
+    return _classes(*(((x - 20, 180, x + 20, 220), SPIKES) for x in centers))
+
+
+def _tracker(*centers: int) -> SpikeTracker:
+    tracker = SpikeTracker(None)
+    tracker.traps = [SpikeTrap(x - 640, 200 - 360) for x in centers]
+    return tracker
+
+
+def test_plate_seen_only_by_the_model_joins_the_row() -> None:
+    """No teste ao vivo, a placa encostada no pilar não era reconhecida, e o bot tentava passar por ela."""
+    memory, tracker = ExplorationMemory(), _tracker(800, 840)
+    tracker.complete_rows(_plates_on_screen(800, 840, 880, 920), memory)
+    assert sorted(round(t.x + 640) for t in tracker.traps) == [800, 840, 880, 920]
+    assert tracker.blocks((0.0, -1.0), ExplorationMemory(), 0.0) is None  # fora do caminho de quem sobe no centro
+
+
+class RowReader:
+    """Lê só as placas que o teste diz, pela posição na tela."""
+
+    def __init__(self, states: dict[int, str]) -> None:
+        self.states = states
+
+    def find_all(self, frame, name, threshold) -> list:
+        return []
+
+    def score_near(self, frame, name, center, radius) -> float:
+        return 0.7 if self.states.get(round(center[0])) == name else 0.3
+
+
+def test_covered_plate_follows_the_ones_touching_it() -> None:
+    """De perto, o nome do personagem cobre as placas da frente e só a da ponta continua legível."""
+    memory, tracker = ExplorationMemory(), _tracker(800, 840, 880, 1100)
+    tracker._matcher = RowReader({880: SpikeTracker.DOWN})
+    tracker._frames_to_search = 100
+    for step in range(33):
+        tracker.update(BUSY_FRAME, memory, now=step * 0.1)
+    by_x = {round(t.x + 640): t for t in tracker.traps}
+    assert tracker._can_cross(by_x[800], now=3.2)
+    tracker._crossing_until = -math.inf
+    assert not tracker._can_cross(by_x[1100], now=3.2)  # de outra fileira
+
+
+def test_one_raised_plate_stops_the_whole_row() -> None:
+    memory, tracker = ExplorationMemory(), _tracker(800, 840)
+    tracker._matcher = RowReader({800: SpikeTracker.UP, 840: SpikeTracker.DOWN})
+    tracker._frames_to_search = 100
+    for step in range(40):
+        tracker.update(BUSY_FRAME, memory, now=step * 0.1)
+    assert not any(tracker._can_cross(trap, now=3.9) for trap in tracker.traps)
+
+
+def test_deduced_plate_disappears_when_the_model_stops_seeing_it() -> None:
+    memory, tracker = ExplorationMemory(), _tracker(800)
+    tracker.complete_rows(_plates_on_screen(800, 840), memory)
+    for _ in range(tracker.MAX_MISSES):
+        tracker.complete_rows(_plates_on_screen(800), memory)
+    assert len(tracker.traps) == 1
