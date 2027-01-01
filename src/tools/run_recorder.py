@@ -155,9 +155,13 @@ class RunRecorder:
         traps: Sequence[SpikeTrap] = (),
         fire_lanes: Sequence[tuple[int, int, int, int]] = (),
         floor_model: bool = False,
+        barriers: tuple[int, int] = (0, 0),
         step_ms: float = 0.0,
     ) -> None:
-        """Chamado uma vez por frame. enemies são os que o bot considerou, entre os detectados."""
+        """Chamado uma vez por frame. enemies são os que o bot considerou, entre os detectados.
+
+        barriers conta, desde o começo da fase, as barreiras quebráveis abertas e as abandonadas.
+        """
         if not self.active:
             return
         began = time.perf_counter()
@@ -165,6 +169,7 @@ class RunRecorder:
         if self._queue.qsize() < MAX_PENDING_RECORDS:
             record = describe(snapshot, now, enemies, traps, fire_lanes, floor_model)
             record["t"] = round(elapsed, 3)
+            record["barriers"] = list(barriers)
             record["ms"] = round(step_ms, 1)
             self._queue.put(("record", record))
             self._records += 1

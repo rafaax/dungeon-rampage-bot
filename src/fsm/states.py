@@ -24,6 +24,7 @@ class MicroState(Enum):
     REST = auto()  # parado longe de perigo até recuperar parte da vida
     GO_TO_EXIT = auto()  # indo ao portão que conclui a fase
     WAIT_SPIKES = auto()  # parado antes de uma placa, até os espinhos recolherem
+    BREAK_BARRIER = auto()  # abrindo passagem por obstáculos quebráveis que fecham o caminho
 
 
 @dataclass

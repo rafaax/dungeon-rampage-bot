@@ -159,3 +159,16 @@ def test_tabela_junta_as_partidas(
     assert "4 partida(s)" in command(monkeypatch, capsys, "--dir", tmp_path, "--all")
     assert "Tempo em cada estado" in command(monkeypatch, capsys, "--dir", tmp_path, "--run", "run_2")
     assert "Nenhuma partida" in command(monkeypatch, capsys, "--dir", tmp_path / "vazia")
+
+
+def test_barreiras_abertas_e_abandonadas_no_resumo() -> None:
+    summary = Run().add(2, speed=150).add(4.5, state="BREAK_BARRIER", barriers=[2, 1]).summary()
+    assert summary["barriers"] == [2, 1]
+    assert [s["cause"] for s in summary["stalls"]] == ["parado abrindo barreira"]
+    assert causes(summary) == []  # parar para golpear é esperado
+    text = format_run("run_x", summary)
+    assert "abrindo barreira" in text and "2 aberta(s), 1 tentativa(s) abandonada(s)" in text
+
+
+def test_partida_antiga_sem_dados_de_barreira() -> None:
+    assert Run().add(1).summary()["barriers"] == [0, 0]

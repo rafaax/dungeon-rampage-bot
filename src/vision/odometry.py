@@ -163,6 +163,20 @@ class ExplorationMemory:
         if tile is not None:
             self._failures[tile] = max(int(self._failures[tile]), self.FAILURES_PER_VISIT)
 
+    def was_seen(self, offsets_x: np.ndarray, offsets_y: np.ndarray) -> np.ndarray:
+        """Quais destes pontos já estiveram no alcance do personagem. Ao contrário do visits_at, não conta os
+        que só foram descartados por falta de acesso."""
+        found = [
+            (index := self._index(col, row)) is not None and self._visits[index] > 0
+            for col, row in self._tiles_of(offsets_x, offsets_y)
+        ]
+        return np.array(found, dtype=bool)
+
+    def forgive(self, x: float, y: float) -> None:
+        """Esquece as tentativas frustradas em volta de um ponto do mapa, porque o caminho até ele se abriu."""
+        for tile in self._tiles_around(x, y, self.VISIT_RADIUS):
+            self._failures[tile] = 0
+
     def _index(self, col: int, row: int) -> tuple[int, int] | None:
         half = self.TILES // 2
         inside = 0 <= row + half < self.TILES and 0 <= col + half < self.TILES

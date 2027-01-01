@@ -44,7 +44,7 @@ FIRE_MARGIN = 20
 # Parado: tempo sem se afastar STILL_RADIUS do mesmo ponto
 STILL_RADIUS, STILL_SECONDS = 80, 4.0
 # Parar nestes estados é normal até este tempo
-PATIENCE = {"REST": math.inf, "COMBAT": 20.0, "WAIT_SPIKES": 6.0}
+PATIENCE = {"REST": math.inf, "COMBAT": 20.0, "WAIT_SPIKES": 6.0, "BREAK_BARRIER": 6.0}
 AIMLESS_SECONDS = 20.0  # explorando sem descobrir nada
 BUMPS, BUMP_GAP_SECONDS = 3, 5.0  # destravamentos seguidos
 
@@ -59,6 +59,7 @@ ACTIVITY = {
     "REST": "descansando",
     "GO_TO_EXIT": "indo à saída",
     "WAIT_SPIKES": "esperando espinhos",
+    "BREAK_BARRIER": "abrindo barreira",
 }
 
 
@@ -104,6 +105,7 @@ def summarize(info: dict[str, Any], records: list[Record]) -> dict[str, Any]:
         "losses": losses,
         "stalls": _find_stalls(records[:alive]),
         "unstucks": _count_unstucks(records),
+        "barriers": records[-1].get("barriers", [0, 0]) if records else [0, 0],  # falta nas partidas antigas
         "death": _explain_death(records, alive, losses) if result == DEFEAT else None,
         "floor_model": round(sum(r["grid"] == "modelo" for r in records) / len(records), 3) if records else None,
         "step_ms": {
@@ -349,6 +351,8 @@ def format_run(name: str, summary: dict[str, Any]) -> str:
     ] or ["  nenhuma"]
     unstucks = ", ".join(f"{count} {activity}" for activity, count in summary["unstucks"].items())
     lines += ["", f"Destravamentos: {unstucks or 'nenhum'}"]
+    opened, failed = summary["barriers"]
+    lines.append(f"Barreiras quebráveis: {opened} aberta(s), {failed} tentativa(s) abandonada(s)")
     if summary["floor_model"] is not None:
         lines.append(f"Grade pelo modelo de chão: {summary['floor_model']:.0%} dos frames")
     if summary["step_ms"]:
