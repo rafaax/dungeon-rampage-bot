@@ -1,13 +1,26 @@
-"""Barreiras de caixotes: reconhecimento em recortes de duas partidas reais."""
+"""Barreiras de caixotes: reconhecimento em recortes reais e travessia em um corredor simulado.
 
+O corredor usa os recortes de duas partidas reais, mas o chão em volta, as classes do modelo e o que o golpe quebra
+são simulados. Isto cobre as decisões do bot, e não o alcance do golpe nem a física do jogo.
+"""
+
+import math
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 
+from src.config import load_config
+from src.fsm import micro
+from src.fsm.micro import BARRIER_MAX_HITS, MicroFSM
+from src.fsm.states import MicroState
+from src.input.controller import InputController
+from src.vision import stuck
 from src.vision.barriers import BarrierTracker
+from src.vision.detector import Detection
 from src.vision.floor import FLOOR, WALL
+from src.vision.hud import HudState
 from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory
 from src.vision.screens import ScreenDetector
@@ -16,6 +29,8 @@ from tests.scenes import camera_view, make_floor, make_masonry, make_world
 ROOT = Path(__file__).resolve().parents[1]
 CROPS = ROOT / "tests" / "data" / "barriers"
 CRATE = cv2.imread(str(ROOT / "assets" / "templates" / "crate.png"))
+HUD = HudState(hp_ratio=1.0, mana_ratio=1.0, rampage_ratio=0.0, rampage_ready=False)
+STEP = 0.05
 CENTER = 1500  # o personagem começa no centro do mundo, e as posições abaixo são relativas a ele
 
 
@@ -24,13 +39,31 @@ def screens() -> ScreenDetector:
     return ScreenDetector(ROOT / "assets" / "templates")
 
 
+class Clock:
+    now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    fake = Clock()
+    monkeypatch.setattr(micro, "time", fake)
+    monkeypatch.setattr(stuck, "time", fake)
+    return fake
+
+
 class World:
-    """Corredor com caixotes. Faz o papel da tela e do modelo de chão."""
+    """Corredor com caixotes. Faz o papel da tela, do modelo de chão e do jogo."""
 
     def __init__(self, corridor: tuple[int, int, int, int]) -> None:
         self.image = make_masonry()
         self.plain = make_floor(make_world())
         self.classes = np.full(self.image.shape[:2], WALL, np.uint8)
+        self.x = self.y = 0.0
+        self.crates: dict[tuple[int, int], int] = {}
+        self.enemies: list[Detection] = []
         self.open(corridor)
 
     def open(self, area: tuple[int, int, int, int]) -> None:
@@ -38,21 +71,94 @@ class World:
         self.image[y1:y2, x1:x2] = self.plain[y1:y2, x1:x2]
         self.classes[y1:y2, x1:x2] = FLOOR
 
-    def add_crate(self, x: int, y: int) -> None:
+    def add_crate(self, x: int, y: int, draw: bool = True) -> None:
+        self.crates[x, y] = 0
         area = np.s_[CENTER + y - 24 : CENTER + y + 24, CENTER + x - 20 : CENTER + x + 20]
         self.classes[area] = WALL
-        self.image[area] = CRATE
+        if draw:
+            self.image[area] = CRATE
+
+    def paste_real_rows(self, name: str, left: int, top: int) -> int:
+        """Cola o recorte de uma partida, com os caixotes no lugar em que aparecem nele. Devolve quantos são."""
+        crop = cv2.imread(str(CROPS / name))
+        h, w = crop.shape[:2]
+        self.image[CENTER + top : CENTER + top + h, CENTER + left : CENTER + left + w] = crop
+        scores = cv2.matchTemplate(crop, CRATE, cv2.TM_CCOEFF_NORMED)
+        while (best := cv2.minMaxLoc(scores))[1] >= 0.5:
+            x, y = best[3]
+            scores[max(0, y - 15) : y + 16, max(0, x - 15) : x + 16] = -1
+            self.add_crate(left + x + 20, top + y + 24, draw=False)
+        return len(self.crates)
 
     def predict(self, frame: np.ndarray) -> np.ndarray:
-        strip = camera_view(self.classes, 0, 0)[80:640]
+        strip = camera_view(self.classes, round(self.x), round(self.y))[80:640]
         return cv2.resize(strip, (320, 144), interpolation=cv2.INTER_NEAREST)
 
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        return self.enemies
+
     def view(self) -> np.ndarray:
-        frame = camera_view(self.image, 0, 0)
+        frame = camera_view(self.image, round(self.x), round(self.y))
         # Corpo e nome, que encobrem os caixotes quando ele encosta
         cv2.ellipse(frame, (640, 345), (22, 40), 0, 0, 360, (90, 30, 90), -1)
         cv2.putText(frame, "player name", (575, 296), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (40, 180, 230), 2)
         return frame
+
+    def move(self, dx: float, dy: float) -> None:
+        for step_x, step_y in ((dx, 0.0), (0.0, dy)):  # um eixo por vez, para deslizar rente às paredes
+            x, y = self.x + step_x, self.y + step_y
+            left, top = round(CENTER + x - 14), round(CENTER + y + 19)
+            feet = self.classes[top : top + 12, left : left + 28]
+            if (feet != WALL).all():
+                self.x, self.y = x, y
+
+    def hit(self, direction: tuple[float, float], needed: int) -> None:
+        """O golpe acerta um caixote só, o mais próximo na direção em que ele está virado."""
+        reachable = []
+        for x, y in self.crates:
+            gap = min(max(self.x, x - 20), x + 20) - self.x, min(max(self.y + 25, y - 24), y + 24) - self.y - 25
+            distance = math.hypot(*gap)
+            if distance < 50 and gap[0] * direction[0] + gap[1] * direction[1] >= 0.7 * distance:
+                reachable.append((distance, (x, y)))
+        if reachable:
+            crate = min(reachable)[1]
+            self.crates[crate] += 1
+            if self.crates[crate] >= needed:
+                del self.crates[crate]
+                self.open((crate[0] - 20, crate[1] - 24, crate[0] + 20, crate[1] + 24))
+
+
+class Simulation:
+    def __init__(self, world: World, screens: ScreenDetector, clock: Clock, hits_needed: int = 2) -> None:
+        config = load_config()
+        config["stuck_recorder"]["enabled"] = config["frame_collector"]["enabled"] = False
+        self.world, self.clock, self.hits_needed = world, clock, hits_needed
+        self.controller = InputController(config["controls"], dry_run=True)
+        self.taps: list[str] = []
+        self.controller.tap = lambda key: self.taps.append(key) or True  # type: ignore[method-assign,func-returns-value]
+        self.fsm = MicroFSM(config, world, self.controller, screens, floor_segmenter=world)  # type: ignore[arg-type]
+        self.states: list[MicroState] = []
+
+    def step(self) -> None:
+        self.taps.clear()
+        self.fsm.step(self.world.view(), HUD)
+        self.states.append(self.fsm.state)
+        dx, dy = self.controller.direction
+        if "weapon_1" in self.taps:
+            self.world.hit((dx, dy), self.hits_needed)
+        self.world.move(7.5 * dx, 7.5 * dy)
+        self.clock.now += STEP
+
+    def run(self, seconds: float, until=lambda: False) -> bool:
+        for _ in range(round(seconds / STEP)):
+            self.step()
+            if until():
+                return True
+        return False
+
+    @property
+    def breaking_seconds(self) -> float:
+        return self.states.count(MicroState.BREAK_BARRIER) * STEP
 
 
 @pytest.mark.parametrize("brightness", [1.0, 1.35])
@@ -68,6 +174,55 @@ def test_reconhece_as_fileiras_das_partidas_reais(
     assert 5 * rows - 1 <= len(tracker.pieces) <= 5 * rows  # o último pode estar atrás do muro
 
 
+@pytest.mark.parametrize("hits_needed", [1, 2])
+@pytest.mark.parametrize("name, left, top", [
+    ("fileiras_coladas.png", -108, -320), ("fileiras_separadas.png", -140, -440),
+])
+def test_abre_as_barreiras_reais_e_segue(
+    screens: ScreenDetector, clock: Clock, name: str, left: int, top: int, hits_needed: int
+) -> None:
+    world = World((-100, -1100, 100, 100))
+    assert world.paste_real_rows(name, left, top) >= 9
+    sim = Simulation(world, screens, clock, hits_needed)
+    assert sim.run(15, until=lambda: world.y < top - 80)
+    assert MicroState.BREAK_BARRIER in sim.states
+
+
+def test_sem_reconhecer_a_barreira_fica_preso(
+    screens: ScreenDetector, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(BarrierTracker, "KINDS", ())
+    world = World((-100, -1100, 100, 100))
+    world.paste_real_rows("fileiras_coladas.png", -108, -320)
+    assert not Simulation(world, screens, clock, hits_needed=99).run(8, until=lambda: world.y < -400)
+
+
+def test_abre_barreira_ao_lado(screens: ScreenDetector, clock: Clock) -> None:
+    world = World((-100, -100, 1100, 100))
+    for y in range(-80, 101, 40):
+        world.add_crate(420, y)
+    assert Simulation(world, screens, clock).run(15, until=lambda: world.x > 500)
+
+
+def test_desiste_se_nada_quebra(screens: ScreenDetector, clock: Clock) -> None:
+    world = World((-100, -1100, 100, 100))
+    world.paste_real_rows("fileiras_coladas.png", -108, -320)
+    sim = Simulation(world, screens, clock, hits_needed=10_000)
+    sim.run(15)
+    assert sim.fsm._barriers_failed == 1 and sim.fsm._barriers_opened == 0
+    assert sum(world.crates.values()) <= BARRIER_MAX_HITS + 3  # mais os do destravamento, que também golpeia
+    assert sim.states[-1] != MicroState.BREAK_BARRIER
+
+
+def test_ignora_caixotes_com_saida_livre(screens: ScreenDetector, clock: Clock) -> None:
+    world = World((-100, -1100, 100, 100))
+    for x in (-80, -40):
+        world.add_crate(x, -250)
+    sim = Simulation(world, screens, clock)
+    assert sim.run(10, until=lambda: world.y < -400)
+    assert MicroState.BREAK_BARRIER not in sim.states
+
+
 def test_ignora_enfeite_encostado_na_parede(screens: ScreenDetector) -> None:
     world = World((-300, -200, 300, 200))  # sala fechada, com a fileira colada no muro de cima
     for x in (-80, -40, 0, 40):
@@ -78,6 +233,18 @@ def test_ignora_enfeite_encostado_na_parede(screens: ScreenDetector) -> None:
     assert len(tracker.pieces) == 4
     _, grid = navigator.grid_for(frame, [], [], [], world.predict(frame))
     assert navigator.find_breach(grid, [p.box(memory) for p in tracker.pieces], True, memory) is None
+
+
+def test_inimigo_ao_alcance_interrompe_a_quebra(screens: ScreenDetector, clock: Clock) -> None:
+    world = World((-100, -1100, 100, 100))
+    world.paste_real_rows("fileiras_coladas.png", -108, -320)
+    sim = Simulation(world, screens, clock, hits_needed=2)
+    assert sim.run(10, until=lambda: any(world.crates.values()))
+    world.enemies = [Detection("enemy", 0.9, 690, 340, 730, 400)]
+    sim.run(0.5)
+    assert sim.states[-1] == MicroState.COMBAT
+    world.enemies = []
+    assert sim.run(10, until=lambda: world.y < -400)  # depois da luta, termina de abrir
 
 
 def test_peca_que_some_da_tela_e_esquecida(screens: ScreenDetector) -> None:
