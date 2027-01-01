@@ -106,17 +106,20 @@ class InputController:
         import pydirectinput
 
         for key in list(self._held_keys - desired):
-            pydirectinput.keyUp(key)
+            pydirectinput.keyUp(key, _pause=False)
             self._held_keys.remove(key)
 
         for key in desired - self._held_keys:
-            pydirectinput.keyDown(key)
+            pydirectinput.keyDown(key, _pause=False)
             self._held_keys.add(key)
 
         return bool(self._held_keys)
 
     def release_all(self) -> None:
-        """Solta todas as teclas pressionadas (chamado em trocas de tela e no kill switch)."""
+        """Solta todas as teclas pressionadas (chamado em trocas de tela e no kill switch).
+
+        Ignora o failsafe: com o cursor no canto da tela, ele impediria de soltar as teclas.
+        """
         if not self._held_keys:
             return
         if self.dry_run:
@@ -124,6 +127,10 @@ class InputController:
             return
         import pydirectinput
 
-        for key in list(self._held_keys):
-            pydirectinput.keyUp(key)
+        failsafe, pydirectinput.FAILSAFE = pydirectinput.FAILSAFE, False
+        try:
+            for key in self._held_keys:
+                pydirectinput.keyUp(key, _pause=False)
+        finally:
+            pydirectinput.FAILSAFE = failsafe
         self._held_keys.clear()
