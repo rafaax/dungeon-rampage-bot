@@ -93,6 +93,36 @@ visitadas (azul) e de fronteira (verde), somente leitura:
 python -m src.debug_overlay
 ```
 
+## Diagnóstico das partidas
+
+Cada partida fica gravada em uma pasta de `logs/runs/`, com:
+
+- `run.log`: as mensagens do console.
+- `frames.jsonl`: uma linha por frame com estado, posição, direção, vida, inimigos, destino, espinhos conhecidos,
+  faixas de fogo e se a grade veio do modelo de chão (`modelo`) ou dos contornos (`contornos`).
+- `images/`: a tela limpa a cada 0,75 s. O nome é o segundo da partida.
+- `run.json`, `summary.json` e `resumo.txt`: resultado, duração, tempo em cada estado, trechos parados, perdas de vida
+  e o que havia por perto.
+
+A partida começa ao entrar na fase e termina em vitória, derrota ou interrupção (bot encerrado ou volta à cidade).
+Para juntar várias em uma tabela, com fases concluídas, mortes e travamentos por causa:
+
+```powershell
+python -m src.tools.run_report --last 10
+```
+
+Use `--run <parte do nome>` para ver o resumo completo de uma partida e `--all` para incluir as de `--dry-run` e
+`--macro-only`.
+
+- As causas são deduzidas do que havia em volta do personagem. Com duas coisas por perto, as duas aparecem, como em
+  `espinhos+inimigos`.
+- As perdas de vida dependem da leitura da barra de vida. Se ela errar, a causa sai do que havia por perto no fim.
+- A fase mostrada é a que o bot acredita estar jogando. Se ele for iniciado dentro de outra, o nome sai errado.
+
+A gravação roda em uma thread à parte, e uma falha nela não para o bot. Ao passar de 3 GB de imagens, as das partidas
+mais antigas são apagadas, mas os dados e logs ficam. Os limites estão na seção `run_recorder` de
+`config/settings.yaml`. As imagens mostram o nome do personagem e podem mostrar o chat: confira antes de publicá-las.
+
 ## Diagnóstico de travamentos
 
 Durante a execução, o bot salva um snapshot anotado em `logs/stuck/stuck_<data>_<estado>.jpg` quando passa mais
