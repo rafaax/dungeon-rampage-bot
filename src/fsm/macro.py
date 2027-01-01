@@ -15,6 +15,10 @@ from src.vision.screens import GameScreen, ScreenDetector
 
 logger = logging.getLogger(__name__)
 
+# Alguns botões demoram a aparecer ou a ficar verdes: só depois disto a falta deles é um problema
+MISSING_BUTTON_SECONDS = 5.0
+MISSING_BUTTON_REPEAT_SECONDS = 60.0
+
 
 class MacroFSM:
     """Controla o ciclo fora de combate: cidade, escolha/regressão de dungeon, derrota e vitória."""
@@ -55,6 +59,8 @@ class MacroFSM:
         self.state = MacroState.IDLE
         self._next_action_at: float = 0.0
         self._outcome_recorded: bool = False
+        self._screen = GameScreen.UNKNOWN
+        self._warn_missing_at: dict[str, float] = {}  # botões procurados e não achados na tela atual
 
     def _can_act(self) -> bool:
         return time.monotonic() >= self._next_action_at
@@ -62,9 +68,36 @@ class MacroFSM:
     def _set_cooldown(self, seconds: float) -> None:
         self._next_action_at = time.monotonic() + seconds
 
+    def _find_button(
+        self,
+        frame: np.ndarray,
+        name: str,
+        threshold: float | None = None,
+        anchor: tuple[float, float] = (0.5, 0.5),
+    ) -> tuple[int, int, float] | None:
+        """Procura um botão da tela atual e avisa no log se ele continua faltando."""
+        button = self.screen_detector.find_template(frame, name, threshold=threshold, anchor=anchor)
+        now = time.monotonic()
+        if button is not None:
+            self._warn_missing_at.pop(name, None)
+        elif now >= self._warn_missing_at.setdefault(name, now + MISSING_BUTTON_SECONDS):
+            self._warn_missing_at[name] = now + MISSING_BUTTON_REPEAT_SECONDS
+            closest = self.screen_detector.find_template(frame, name, threshold=-1.0)
+            logger.warning(
+                "%s -> botão '%s' não encontrado. O bot está parado nesta tela (semelhança %.2f, mínimo %.2f).",
+                self._screen.name,
+                name,
+                closest[2] if closest else 0.0,
+                self.screen_detector.threshold if threshold is None else threshold,
+            )
+        return button
+
     def step(self, frame: np.ndarray, region: WindowRegion) -> GameScreen:
         self.controller.release_due()
         screen = self.screen_detector.detect_screen(frame)
+        if screen != self._screen:
+            self._screen = screen
+            self._warn_missing_at.clear()
         self.recorder.before_step(screen, self.dungeon_nodes[self.metrics.dungeon_index]["name"])
 
         if screen == GameScreen.TOWN:
@@ -90,7 +123,7 @@ class MacroFSM:
         self.controller.release_all()
         if not self._can_act():
             return
-        battle_btn = self.screen_detector.find_template(frame, "town_battle_btn")
+        battle_btn = self._find_button(frame, "town_battle_btn")
         if battle_btn:
             logger.info("TOWN -> clicando em BATTLE!")
             self.controller.click_pixel(region, battle_btn[0], battle_btn[1])
@@ -126,29 +159,31 @@ class MacroFSM:
 
     def _handle_dungeon_confirm(self, frame: np.ndarray, region: WindowRegion) -> None:
         self.state = MacroState.CONFIRM_SOLO_AND_START
+        self.micro.reset_run()
         self.controller.release_all()
         if not self._can_act():
             return
 
         # Garante modo solo: localiza o checkbox de 'PLAY WITH FRIENDS ONLY' e verifica se está marcado
-        checkbox = self.screen_detector.find_template(
+        checkbox = self._find_button(
             frame,
             "friends_only_unchecked",
             threshold=0.75,
             anchor=(0.93, 0.5),
         )
-        if checkbox and not self._is_checkbox_checked(frame, checkbox[0], checkbox[1]):
+        if checkbox is None:
+            return  # sem ver a caixa, não há como garantir o modo solo
+        if not self._is_checkbox_checked(frame, checkbox[0], checkbox[1]):
             logger.info("DUNGEON_CONFIRM -> marcando PLAY WITH FRIENDS ONLY")
             self.controller.click_pixel(region, checkbox[0], checkbox[1])
             self._set_cooldown(0.6)
             return
 
-        battle_btn = self.screen_detector.find_template(frame, "dungeon_confirm_battle")
+        battle_btn = self._find_button(frame, "dungeon_confirm_battle")
         if battle_btn:
             logger.info("DUNGEON_CONFIRM -> iniciando dungeon solo (BATTLE)")
             self.metrics.run_started_at = time.monotonic()
             self._outcome_recorded = False
-            self.micro.reset_run()
             self.controller.click_pixel(region, battle_btn[0], battle_btn[1])
             self._set_cooldown(2.0)
 
@@ -190,7 +225,7 @@ class MacroFSM:
             return
 
         # Nunca clicar em USE (revive bomb) ou gemas; sempre aguardar EXIT TO TOWN ficar verde
-        exit_btn = self.screen_detector.find_template(frame, "exit_to_town_btn", threshold=0.92)
+        exit_btn = self._find_button(frame, "exit_to_town_btn", threshold=0.92)
         if exit_btn:
             logger.info("KNOCKED_OUT -> clicando em EXIT TO TOWN")
             self.controller.click_pixel(region, exit_btn[0], exit_btn[1])
@@ -222,7 +257,7 @@ class MacroFSM:
             return
 
         # Só age quando a tela de resumo pós-vitória (com botão NEXT) estiver visível
-        continue_btn = self.screen_detector.find_template(frame, "victory_continue_btn", threshold=0.75)
+        continue_btn = self._find_button(frame, "victory_continue_btn", threshold=0.75)
         if not continue_btn:
             return
 
