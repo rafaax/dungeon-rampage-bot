@@ -95,7 +95,7 @@ def main() -> None:
     try:
         while not stop_event.is_set() and saved < args.max_frames:
             frame = capture.grab()
-            if frame is None or not capture.is_window_focused():
+            if frame is None or not capture.accepts_input():
                 time.sleep(0.2)
                 continue
 

@@ -2,7 +2,7 @@ from pathlib import Path
 import pydirectinput
 import pytest
 
-from src.input import mouse
+from src.input import mouse, window_messages
 from src.tools import frame_collector, stuck_recorder
 
 
@@ -54,3 +54,21 @@ def sent_keys(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     monkeypatch.setattr(pydirectinput, "SendInput", send_input)
     monkeypatch.setattr(pydirectinput, "position", lambda: (500, 500))
     return events
+
+
+@pytest.fixture(autouse=True)
+def posted_messages(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int, int, int]]:
+    """Registra (janela, mensagem, wparam, lparam) em vez de mandar mensagens a uma janela de verdade."""
+    messages: list[tuple[int, int, int, int]] = []
+    real = window_messages._user32
+
+    class FakeUser32:
+        MapVirtualKeyW = staticmethod(real.MapVirtualKeyW)
+
+        @staticmethod
+        def PostMessageW(hwnd: int, message: int, wparam: int, lparam: int) -> int:
+            messages.append((hwnd, message, wparam, lparam))
+            return 1
+
+    monkeypatch.setattr(window_messages, "_user32", FakeUser32)
+    return messages

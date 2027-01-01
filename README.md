@@ -9,6 +9,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
 - `src/capture/`:
   - `screen.py`: captura de tela em alta taxa de quadros (`dxcam` / `mss`) e acompanhamento da janela do jogo.
   - `windows.py`: consulta às janelas e aos monitores do Windows.
+  - `background.py`: captura da própria janela do jogo, sem foco ou coberta por outra (`PrintWindow`).
   - `chooser.py`: escolha da janela no terminal quando há mais de uma.
 - `src/vision/`:
   - `screens.py`: detecção de telas fixas (`TOWN`, `WORLD_MAP`, `CONFIRM_DUNGEON`, `VICTORY`, `KNOCKED_OUT`) via OpenCV *template matching*.
@@ -30,7 +31,10 @@ O bot opera em um loop contínuo dividido em quatro módulos:
 - `src/fsm/`:
   - `macro.py`: fluxo fora de combate (cidade, seleção de dungeon, voltar fase em caso de mortes consecutivas, avançar fase após farm).
   - `micro.py`: fluxo em combate (atacar com `J`/`K`/`L`, recuar/curar com `1`/`2`, coletar loot, ignorar itens que não somem ao toque, explorar e contornar obstáculos).
-- `src/input/`: envio de comandos de teclado (`pydirectinput`) e de mouse em qualquer monitor (`SendInput`), com proteção de *kill switch* (`F12`).
+  - `session.py`: limite de partidas ou de tempo da sessão.
+- `src/input/`: comandos de teclado e mouse, com proteção de *kill switch* (`F12`).
+  - `focused.py` e `mouse.py`: pelo teclado (`pydirectinput`) e pelo mouse do Windows (`SendInput`), com o jogo em foco.
+  - `window_messages.py`: direto para a janela do jogo (`PostMessage`), sem foco.
 
 ## Pré-requisitos
 
@@ -82,11 +86,53 @@ A opção também vale para `src.debug_overlay` e `src.tools.collect_dataset`. N
 O bot não troca de janela enquanto a escolhida existir: minimizada, ele espera por ela. Se o jogo for fechado, ele
 solta as teclas e volta a procurar, perguntando de novo se achar mais de uma.
 
-Cada clique só é enviado se o ponto estiver dentro da janela do jogo, com ela em foco e sem outra janela por cima.
+Cada clique só é enviado se o ponto estiver dentro da janela do jogo, com ela em foco e sem outra janela por cima
+(no modo sem foco, só a primeira condição vale).
 Caso contrário, o motivo aparece no log e o bot tenta de novo depois.
 
 A captura usa o `dxcam` no monitor em que o jogo está. O `mss` assume quando a janela fica entre dois monitores, sai
 em parte da tela ou o `dxcam` falha.
+
+### Jogar com a janela sem foco
+
+Para usar o computador enquanto o bot joga:
+
+```powershell
+python -m src.main --background
+```
+
+Para deixar sempre assim, use `window.background: true` em `config/settings.yaml`.
+
+- As teclas e os cliques vão direto para a janela do jogo. O teclado e o cursor continuam seus, e nada é digitado ou
+  clicado em outro programa.
+- O jogo pode ficar coberto por outras janelas, mas não minimizado: minimizado, o bot solta as teclas e espera.
+- O `F12` para o bot com qualquer janela em foco. A exceção são os programas abertos como administrador: o Windows
+  não mostra ao bot o que é digitado neles. Clique em outra janela antes, ou use `Ctrl+C` no terminal do bot.
+- Evite mexer no jogo enquanto o bot joga: os seus comandos se misturam aos dele.
+
+Para conferir se o jogo obedece sem foco, há dois testes curtos. O primeiro roda na cidade, abre o mapa e volta. O
+segundo roda dentro de uma fase, em um lugar aberto e sem inimigos:
+
+```powershell
+python -m src.tools.background_test menus
+python -m src.tools.background_test teclas
+```
+
+Se o bot ficar parado em um menu, procure no log por "não encontrado": a mensagem diz qual botão ele não reconheceu. Sem
+ver a caixa `PLAY WITH FRIENDS ONLY`, ele não inicia a fase.
+
+### Parar depois de um número de partidas ou de um tempo
+
+```powershell
+python -m src.main --background --max-runs 10
+python -m src.main --background --max-minutes 60
+```
+
+As duas opções podem ser usadas juntas: vale a que chegar primeiro. O bot termina a partida em curso, sai da fase e
+para na cidade ou no mapa, com as teclas soltas. Vitórias e derrotas contam.
+
+Se não conseguir sair, ele para onde estiver: 1 minuto depois do resultado da última partida, ou 10 minutos depois do
+fim do tempo.
 
 ### Overlay de diagnóstico
 

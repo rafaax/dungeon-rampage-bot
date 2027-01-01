@@ -5,6 +5,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from src.capture import windows
+from src.capture.background import BackgroundGrabber
 from src.capture.chooser import choose_window, describe_window
 from src.capture.windows import WindowInfo, WindowRegion, fit_game_area
 
@@ -34,7 +35,10 @@ def find_dxcam_output(dxcam: Any, monitor: windows.Monitor) -> Optional[tuple[in
 
 
 class ScreenCapture:
-    """Acompanha a janela do jogo e captura frames via dxcam (GPU/DXGI), com o mss como reserva."""
+    """Acompanha a janela do jogo e captura frames via dxcam (GPU/DXGI), com o mss como reserva.
+
+    Com background, a imagem vem da própria janela, que pode estar sem foco e coberta por outras.
+    """
 
     def __init__(
         self,
@@ -45,6 +49,7 @@ class ScreenCapture:
         choose_from_all: bool = False,
         stop_event: Optional[threading.Event] = None,
         chooser: Callable[[list[WindowInfo], Optional[threading.Event]], WindowInfo] = choose_window,
+        background: bool = False,
     ) -> None:
         self.window_title = window_title
         self.process_name = process_name
@@ -53,6 +58,8 @@ class ScreenCapture:
         self.choose_from_all = choose_from_all
         self._stop_event = stop_event
         self._chooser = chooser
+        self.background = background
+        self._grabber: Optional[BackgroundGrabber] = None
         self._window: Optional[WindowInfo] = None
         self._picked_from_all: Optional[WindowInfo] = None
         self._region: Optional[WindowRegion] = None
@@ -79,6 +86,7 @@ class ScreenCapture:
             target_fps=target_fps,
             choose_from_all=choose_from_all,
             stop_event=stop_event,
+            background=bool(win_cfg.get("background", False)),
         )
 
     def _search(self) -> Optional[WindowInfo]:
@@ -135,12 +143,24 @@ class ScreenCapture:
         """Retorna True se a janela do jogo está em primeiro plano (foco ativo)."""
         return self._window is not None and windows.foreground_window() == self._window.hwnd
 
+    def accepts_input(self) -> bool:
+        """Retorna True se os comandos do bot chegariam ao jogo agora."""
+        return self._region is not None if self.background else self.is_window_focused()
+
+    def target_window(self) -> Optional[int]:
+        """Identificador da janela do jogo, ou None se ela foi fechada."""
+        if self._window is None or not windows.window_exists(self._window.hwnd, self._window.pid):
+            return None
+        return self._window.hwnd
+
     def click_blocker(self, region: WindowRegion, x: int, y: int) -> Optional[str]:
         """Motivo para não clicar em (x, y), calculado sobre `region`, ou None se o clique é seguro."""
         if self._window is None or self._read_region() != region:
             return "a janela do jogo mudou de lugar ou foi fechada"
         if not region.contains(x, y):
             return "o ponto está fora da janela do jogo"
+        if self.background:
+            return None  # o clique vai direto para a janela, coberta ou não
         if not self.is_window_focused():
             return "a janela do jogo está sem foco"
         if windows.top_window_at(x, y) != self._window.hwnd:
@@ -239,15 +259,36 @@ class ScreenCapture:
             logger.warning("A janela do jogo foi fechada.")
             self._window = self._region = None
             self._release_dxcam()
+            self._release_grabber()
             return None
 
         if self._region is None:
             return None
+        if self.background:
+            return self._grab_background()
         frame = self._grab_dxcam(self._region) if self.backend == "dxcam" else None
         return frame if frame is not None else self._grab_mss(self._region)
 
+    def _grab_background(self) -> Optional[np.ndarray]:
+        assert self._window is not None
+        if self._grabber is None or self._grabber.hwnd != self._window.hwnd:
+            self._release_grabber()
+            self._grabber = BackgroundGrabber(self._window.hwnd)
+        shot = self._grabber.grab()
+        if shot is None:
+            return None
+        # A posição de quando o frame foi tirado: se a janela mudou depois, o click_blocker recusa o clique
+        frame, self._region = shot
+        return frame
+
+    def _release_grabber(self) -> None:
+        if self._grabber is not None:
+            self._grabber.close()
+            self._grabber = None
+
     def close(self) -> None:
         self._release_dxcam()
+        self._release_grabber()
         if self._sct is not None:
             self._sct.close()
             self._sct = None

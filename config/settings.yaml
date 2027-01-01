@@ -4,6 +4,9 @@ window:
   capture_backend: "dxcam"
   expected_width: 1280
   expected_height: 720
+  # true: joga com a janela sem foco e até coberta por outras, mas não minimizada. As teclas e os cliques vão direto
+  # para ela, sem mexer no teclado nem no cursor. false: o jogo precisa estar em foco.
+  background: false
 
 loop:
   target_fps: 20
