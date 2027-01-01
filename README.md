@@ -53,6 +53,9 @@ python -m src.main
 
 Pressione **`F12`** a qualquer momento para encerrar o bot imediatamente.
 
+Se o jogo deixar de registrar golpes ou poções, aumente `input.tap_seconds` em `config/settings.yaml`: é quanto tempo
+essas teclas ficam apertadas.
+
 Para conferir a captura e as coordenadas dos cliques sem enviar nada ao jogo:
 
 ```powershell
