@@ -8,6 +8,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from src.fsm.demolition import Demolition
 from src.fsm.states import MicroState
 from src.input.controller import InputController
 from src.tools.frame_collector import FrameCollector
@@ -58,6 +59,8 @@ REST_CALM_SECONDS = 1.5  # sem inimigos à vista antes de parar
 REST_MAX_SECONDS = 60.0  # o jogo expulsa quem fica parado por alguns minutos
 REST_COOLDOWN_SECONDS = 20.0  # depois de ser atingido ou de descansar o máximo
 REST_DAMAGE = 0.03  # perda de vida que mostra que o lugar não é seguro
+# Por quanto tempo uma perda de vida indica que os inimigos por perto o alcançam
+HURT_SECONDS = 1.5
 # Pausa depois de dar com o portão de saída fechado: é preciso derrotar o chefe antes
 EXIT_RETRY_SECONDS = 15.0
 # Duração da manobra de destravamento
@@ -189,6 +192,7 @@ class MicroFSM:
         self.exit_gate = ExitGate(screen_detector)
         self.fire = FireTracker(screen_detector)
         self.barriers = BarrierTracker(screen_detector)
+        self.demolition = Demolition(self.navigator, screen_detector)
         self.switches = SwitchTracker(screen_detector)
         self.decoys = DecoyFilter()
         self.stuck_detector = StuckDetector(
@@ -211,6 +215,7 @@ class MicroFSM:
         self.fire.reset()
         self.decoys.reset()
         self.barriers.reset()
+        self.demolition.reset()
         self.switches.reset()
         self.spikes.seal(self.switches.in_cage)
         self.stuck_detector.reset()
@@ -240,6 +245,9 @@ class MicroFSM:
         self._spike_wait_since: float | None = None
         self._spike_wait_last_at: float = 0.0
         self._plate_heading: tuple[float, float] | None = None  # rumo com que entrou nas placas em que está
+        self._last_hp: float = 0.0
+        self._hurt_at: float = -math.inf  # última perda de vida
+        self._spotted: list[tuple[float, float]] = []  # inimigos à vista, mesmo sem caminho, em posição normalizada
         self._threats: list[tuple[float, float]] = []  # inimigos do frame, relativos ao personagem
         self._enemy_seen_frames: int = 0
         self._wall_slide_sign: float = 1.0
@@ -309,6 +317,10 @@ class MicroFSM:
             self.navigator.mark_route(grid, self._route - (memory.world_x, memory.world_y))
 
         self.navigator.note_access(grid, memory)
+        self._spotted = sorted(
+            ((e.center[0] / w, e.center[1] / frame.shape[0]) for e in enemies),
+            key=lambda e: math.hypot((e[0] - 0.5) * VIEW_W, (e[1] - 0.5) * VIEW_H),
+        )
         enemies = self._within_reach(enemies, grid, (w, frame.shape[0]), now)
         if enemies:
             self._enemy_seen_at = now
@@ -317,7 +329,14 @@ class MicroFSM:
         self._threats = [(e.center[0] * scale - VIEW_W / 2, e.center[1] * scale - VIEW_H / 2) for e in enemies]
         self._grid = grid
         self._path = None
+        if hud.hp_ratio < self._last_hp - REST_DAMAGE:
+            self._hurt_at = now
+        self._last_hp = hud.hp_ratio
+        self.demolition.update(frame, grid, self._floor_seen, memory, hud.hp_ratio, now)
+        next_attack_at = self._next_attack_at
         self._act(frame, hud, shift, enemies, loots, rays, grid, now)
+        if self._next_attack_at != next_attack_at:
+            self.demolition.note_hit(self.controller.direction, self._floor_seen, memory, hud.hp_ratio, now)
         self._route = None
         if self._path is not None:
             cells = np.array(self._path.cells)
@@ -343,7 +362,7 @@ class MicroFSM:
             traps=self.spikes.traps,
             fire_lanes=fire_lanes,
             floor_model=self._floor_seen,
-            barriers=(self._barriers_opened, self._barriers_failed),
+            barriers=(self._barriers_opened + self.demolition.explosions, self._barriers_failed),
             step_ms=(perf_counter() - began) * 1000,
         )
 
@@ -381,6 +400,10 @@ class MicroFSM:
         attack_range_px = w * self.attack_range_ratio
         melee_stop_px = w * self.melee_stop_ratio
         previous_state = self.state
+
+        # 0. Barril explosivo aceso ou a caminho de ser golpeado
+        if self._blow_open(hud, shift, grid, now):
+            return
 
         # 1. Manobra ativa de desvio de parede (recua brevemente e segue numa nova direção livre)
         if now < self._unstuck_phase_until:
@@ -564,6 +587,61 @@ class MicroFSM:
                 # Na borda da tela, o que se busca fica depois da célula de chegada
                 offset = memory.goal[0] - memory.world_x, memory.goal[1] - memory.world_y
             memory.report_failure(*offset, count=count)
+
+    def _blow_open(self, hud: HudState, shift: CameraShift | None, grid: NavGrid, now: float) -> bool:
+        """Abre passagem com um barril explosivo e fica longe de um aceso. Devolve se assumiu o frame."""
+        memory, feet, demolition = self.odometry.memory, self._floor_seen, self.demolition
+        # Quem chega até ele vem antes, menos de sair de perto de um barril aceso
+        attacked = any(
+            math.hypot((x - 0.5) * VIEW_W, (y - 0.5) * VIEW_H) <= VIEW_W * self.attack_range_ratio
+            and (now - self._hurt_at <= HURT_SECONDS or self.navigator.reaches(grid, (x, y), roomy=True))
+            for x, y in self._spotted[:4]
+        )
+        if demolition.fuse is not None:
+            safe = demolition.is_safe(memory)
+            if safe and attacked:
+                return False
+            self.state = MicroState.BREAK_BARRIER
+            self._unstuck_phase_until = 0.0
+            self.stuck_detector.reset()
+            if safe:
+                self.controller.set_movement(0.0, 0.0)
+            else:
+                direction, self._path = demolition.way_out(grid, feet, memory)
+                self._walk(direction, now)
+                self.state = MicroState.BREAK_BARRIER
+            return True
+
+        if now < self._unstuck_phase_until or hud.hp_ratio <= self.retreat_hp_threshold and self._threats:
+            return False
+        if attacked:
+            if demolition.target is not None:
+                demolition.target.progress_at = now  # lutar não é falta de progresso
+            return False
+        path = demolition.way_through(grid, memory, now)
+        if path is not None:
+            self.state, self._path = MicroState.BREAK_BARRIER, path
+            moving = self._walk(path.direction, now)
+            self._check_stuck(shift, moving, path.direction)
+            return True
+        exploring = not self._spotted and memory.goal is None and memory.trail.target is None
+        if not demolition.consider(grid, feet, memory, self._spotted, exploring, now):
+            return False
+        found = demolition.approach(grid, feet, memory, now)
+        if found is None:
+            return False
+        direction, strike, self._path = found
+        self._breach = None
+        self.state = MicroState.BREAK_BARRIER
+        self._walk(direction, now)
+        if self._spike_wait_expired(now):
+            demolition.give_up(now)
+        elif self.state == MicroState.BREAK_BARRIER:
+            self.stuck_detector.reset()  # parado contra o barril é o esperado
+            if strike and now >= self._next_attack_at and self.controller.tap("weapon_1"):
+                self._next_attack_at = now + self.attack_cooldown
+                demolition.count_hit(feet, memory, hud.hp_ratio, now)
+        return True
 
     def _find_barrier(self, frame: np.ndarray, grid: NavGrid, now: float) -> bool:
         """Procura peças quebráveis que fechem o caminho. Devolve se achou e é hora de abri-las.

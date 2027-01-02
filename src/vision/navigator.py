@@ -2,7 +2,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 import heapq
 import math
-from typing import Callable, Sequence
+from typing import Callable, Iterator, Sequence
 import cv2
 import numpy as np
 
@@ -507,10 +507,24 @@ class VisualNavigator:
         found = self._layer_to(grid, target, clear_radius)
         return None if found is None else self._make_path(grid, *found)
 
+    def reaches(self, grid: NavGrid, target: tuple[float, float], roomy: bool = False) -> bool:
+        """Há caminho até o alvo? Com roomy, só vale com folga: sem ela, um muro fino em degraus vaza pelas quinas."""
+        return self._layer_to(grid, target, layers=2 if roomy else 4) is not None
+
+    def reachable_cells(self, grid: NavGrid) -> Iterator[np.ndarray]:
+        """Células alcançáveis em cada tentativa, da mais segura à mais permissiva."""
+        for blocked, _ in self._layers(grid):
+            blocked = blocked.copy()
+            blocked[grid.start[1], grid.start[0]] = False
+            yield self._reachable_from(blocked, grid.start)
+
     def _layer_to(
-        self, grid: NavGrid, target: tuple[float, float], clear_radius: int = 0
+        self, grid: NavGrid, target: tuple[float, float], clear_radius: int = 0, layers: int = 4
     ) -> tuple[np.ndarray, Cell] | None:
-        """As células bloqueadas da tentativa mais segura que alcança o alvo, e a célula dele."""
+        """As células bloqueadas da tentativa mais segura que alcança o alvo, e a célula dele.
+
+        layers é quantas tentativas valem: só as duas primeiras têm a margem ao redor das paredes.
+        """
         first_row, last_row = self._playable_rows(grid)
         gx = min(max(int(target[0] * grid.cols), 0), grid.cols - 1)
         gy = min(max(int(target[1] * grid.rows), first_row), last_row)
@@ -518,7 +532,7 @@ class VisualNavigator:
         # Do caminho mais folgado ao mais apertado. Corredores e portas estreitas podem ser fechados pela
         # margem de inflação, e enfeites do chão podem parecer obstáculos: o custo no A* já os evita.
         near = self._window(gx, gy, 2)
-        for blocked, walls in self._layers(grid):
+        for blocked, walls in self._layers(grid)[:layers]:
             blocked = blocked.copy()
             # Perto do alvo vale a parede real, sem margem: loot encostado no muro é alcançável
             blocked[near] = walls[near]

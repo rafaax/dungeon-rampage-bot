@@ -8,13 +8,17 @@ import math
 
 import cv2
 import numpy as np
+import pytest
 
+from src.fsm.demolition import Demolition
+from src.fsm.states import MicroState
 from src.vision.barriers import EXPLOSIVE, BarrierTracker
 from src.vision.floor import WALL
+from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory
 from src.vision.screens import ScreenDetector
 from tests.scenes import make_masonry
-from tests.test_barriers import CENTER, CROPS, STEP, World, screens  # noqa: F401
+from tests.test_barriers import CENTER, CROPS, STEP, Clock, Simulation, World, clock, screens  # noqa: F401
 
 PILE_LEFT, PILE_TOP = 290, -155
 STAIRS = [
@@ -84,3 +88,66 @@ def test_reconhece_so_os_barris_com_caveira(screens: ScreenDetector) -> None:  #
     found = sorted((round(p.x), round(p.y)) for p in tracker.pieces)
     assert len(found) == 2
     assert all(math.dist(a, b) < 10 for a, b in zip(found, [(317, -80), (363, 24)]))
+
+
+@pytest.mark.parametrize("chain", [True, False])
+def test_explode_a_pilha_de_longe_e_passa(screens: ScreenDetector, clock: Clock, chain: bool) -> None:  # noqa: F811
+    world = PileWorld(chain=chain)
+    world.foes = FOES
+    sim = Simulation(world, screens, clock)
+    assert sim.run(40, until=lambda: len(world.blasts) == 2 and world.x > 270)
+    assert min(world.blasts) >= 200
+    assert sim.fsm.demolition.explosions >= 1
+
+
+def test_desiste_do_barril_que_nao_explode(screens: ScreenDetector, clock: Clock) -> None:  # noqa: F811
+    world = PileWorld(explodes=False)
+    world.foes = FOES
+    sim = Simulation(world, screens, clock)
+    sim.run(50)
+    assert 2 <= len(world.hits) <= 2 * Demolition.HITS * Demolition.MAX_DUDS
+    assert sim.fsm.demolition.target is None and sim.fsm.demolition.explosions == 0
+
+
+def test_inimigo_ao_alcance_vem_antes_do_barril(screens: ScreenDetector, clock: Clock) -> None:  # noqa: F811
+    world = PileWorld()
+    world.foes = [(-130, 40), *FOES]
+    sim = Simulation(world, screens, clock)
+    sim.run(3)
+    assert MicroState.BREAK_BARRIER not in sim.states and MicroState.COMBAT in sim.states
+    assert world.hits == []
+
+
+def test_golpe_de_combate_perto_do_barril_afasta(screens: ScreenDetector, clock: Clock) -> None:  # noqa: F811
+    world = PileWorld()
+    world.x, world.y = 255.0, -85.0
+    world.foes = [(290, -115)]
+    sim = Simulation(world, screens, clock)
+    sim.fsm.odometry.memory.world_x, sim.fsm.odometry.memory.world_y = world.x, world.y
+    assert sim.run(8, until=lambda: bool(world.blasts))
+    assert min(world.blasts) >= 200
+
+
+def test_nao_luta_atraves_do_muro_em_degraus(screens: ScreenDetector, clock: Clock) -> None:  # noqa: F811
+    """Encostado no muro, com inimigos a menos de 90 px do outro lado, ele contorna até os barris."""
+    world = PileWorld()
+    world.x, world.y = 130.0, 90.0
+    world.foes = [(215, 140), *FOES]
+    sim = Simulation(world, screens, clock)
+    sim.fsm.odometry.memory.world_x, sim.fsm.odometry.memory.world_y = world.x, world.y
+    assert sim.run(15, until=lambda: bool(world.hits))
+    fighting = sim.states.count(MicroState.COMBAT) * STEP
+    assert fighting < 2
+
+
+def test_sem_modelo_de_chao_nao_explode_nada(screens: ScreenDetector) -> None:  # noqa: F811
+    world, memory = PileWorld(), ExplorationMemory()
+    demolition = Demolition(VisualNavigator(), screens)
+    demolition._votes = 5
+    navigator = demolition._navigator
+    frame = world.view()
+    _, grid = navigator.grid_for(frame, [], [], [], world.predict(frame))
+    demolition._frames = 9
+    demolition.update(frame, grid, False, memory, 1.0, 0.0)
+    assert len(demolition.barrels) == 2
+    assert not demolition.consider(grid, False, memory, [(0.9, 0.9)], False, 0.0)
