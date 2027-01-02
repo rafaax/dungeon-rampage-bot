@@ -38,7 +38,7 @@ CLICKABLE = {
 }
 
 # Procurados na tela toda sem as cores, o que é bem mais rápido. Quem usa confere depois com score_near, em cores.
-GRAY_SEARCH = {"crate"}
+GRAY_SEARCH = {"crate", "barrel"}
 
 
 class ScreenDetector:

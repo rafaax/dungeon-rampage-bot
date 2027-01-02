@@ -35,6 +35,9 @@ class BarrierKind:
 # Nas 130 imagens do dataset, entre claras, escuras e de gelo, tudo que passou de 0.55 na área jogável era caixote.
 # Um barril, a peça mais parecida, não passa.
 CRATE = BarrierKind("crate", 0.55, 20, 24)
+# O template é só o miolo, porque o chão aparece nos cantos. Nas mesmas imagens e nas partidas gravadas, tudo que
+# passou de 0.60 era barril. O barril com uma caveira em chamas, que parece explosivo, deve ficar fora: chega a 0.45.
+BARREL = BarrierKind("barrel", 0.60, 20, 24)
 
 
 @dataclass(frozen=True)
@@ -55,7 +58,7 @@ class Piece:
 class BarrierTracker:
     """Localiza as peças quebráveis da tela e guarda a posição delas no mapa."""
 
-    KINDS = (CRATE,)
+    KINDS = (CRATE, BARREL)
     # A busca na tela toda usa metade da resolução, e ali a semelhança cai até 0.15 conforme a posição da peça
     COARSE_MARGIN = 0.05
     REFINE_RADIUS = 4

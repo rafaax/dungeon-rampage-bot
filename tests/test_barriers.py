@@ -1,4 +1,4 @@
-"""Barreiras de caixotes: reconhecimento em recortes reais e travessia em um corredor simulado.
+"""Barreiras de caixotes e barris: reconhecimento em recortes reais e travessia em um corredor simulado.
 
 O corredor usa os recortes de partidas reais, mas o chão em volta, as classes do modelo e o que o golpe quebra
 são simulados. Isto cobre as decisões do bot, e não o alcance do golpe nem a física do jogo.
@@ -29,6 +29,7 @@ from tests.scenes import camera_view, make_floor, make_masonry, make_world
 ROOT = Path(__file__).resolve().parents[1]
 CROPS = ROOT / "tests" / "data" / "barriers"
 CRATE = cv2.imread(str(ROOT / "assets" / "templates" / "crate.png"))
+BARREL = cv2.imread(str(ROOT / "assets" / "templates" / "barrel.png"))
 HUD = HudState(hp_ratio=1.0, mana_ratio=1.0, rampage_ratio=0.0, rampage_ready=False)
 STEP = 0.05
 CENTER = 1500  # o personagem começa no centro do mundo, e as posições abaixo são relativas a ele
@@ -79,17 +80,18 @@ class World:
         if draw:
             self.image[area] = CRATE
 
-    def paste_real_rows(self, name: str, left: int, top: int) -> int:
-        """Cola o recorte de uma partida, com os caixotes no lugar em que aparecem nele. Devolve quantos são."""
+    def paste_real_rows(self, name: str, left: int, top: int, piece: np.ndarray = CRATE) -> int:
+        """Cola o recorte de uma partida, com as peças no lugar em que aparecem nele. Devolve quantas são."""
         crop = cv2.imread(str(CROPS / name))
         h, w = crop.shape[:2]
         self.image[CENTER + top : CENTER + top + h, CENTER + left : CENTER + left + w] = crop
-        scores = cv2.matchTemplate(crop, CRATE, cv2.TM_CCOEFF_NORMED)
+        before, (piece_h, piece_w) = len(self.crates), piece.shape[:2]
+        scores = cv2.matchTemplate(crop, piece, cv2.TM_CCOEFF_NORMED)
         while (best := cv2.minMaxLoc(scores))[1] >= 0.5:
             x, y = best[3]
             scores[max(0, y - 15) : y + 16, max(0, x - 15) : x + 16] = -1
-            self.add_crate(left + x + 20, top + y + 24, draw=False)
-        return len(self.crates)
+            self.add_crate(left + x + piece_w // 2, top + y + piece_h // 2, draw=False)
+        return len(self.crates) - before
 
     def predict(self, frame: np.ndarray) -> np.ndarray:
         strip = camera_view(self.classes, round(self.x), round(self.y))[80:640]
@@ -356,3 +358,72 @@ def test_peca_encoberta_por_inimigo_continua_guardada(screens: ScreenDetector) -
     assert len(tracker.pieces) == 1
     tracker.search(frame, memory, still_there=lambda box: False)
     assert tracker.pieces == []
+
+
+def barrel_column(world: World, left: int, top: int) -> None:
+    """A coluna de barris em zigue-zague da quarta partida. Do último, atrás do muro, só aparece a tampa."""
+    assert world.paste_real_rows("barris_em_pe.png", left, top, BARREL) == 4
+    x1, y1 = CENTER + left + 8, CENTER + top + 168
+    world.classes[y1 : y1 + 30, x1 : x1 + 40] = WALL
+
+
+def test_reconhece_a_coluna_de_barris(screens: ScreenDetector) -> None:
+    world = World((-900, -100, 100, 84))
+    barrel_column(world, -300, -102)
+    memory, tracker, navigator = ExplorationMemory(), BarrierTracker(screens), VisualNavigator()
+    frame = world.view()
+    tracker.search(frame, memory)
+    assert [piece.kind.template for piece in tracker.pieces] == ["barrel"] * 4
+    _, grid = navigator.grid_for(frame, [], [], [], world.predict(frame))
+    goal = navigator.find_breach(grid, [p.box(memory) for p in tracker.pieces], True, memory)
+    assert goal is not None and goal[0] < -300
+
+
+def test_ignora_barril_com_caveira(screens: ScreenDetector) -> None:
+    """Parece explosivo: não é peça para golpear de perto."""
+    frame = camera_view(make_floor(make_world()), 0, 0)
+    crop = cv2.imread(str(CROPS / "barril_com_caveira.png"))
+    frame[200 : 200 + crop.shape[0], 300 : 300 + crop.shape[1]] = crop
+    tracker = BarrierTracker(screens)
+    tracker.search(frame, ExplorationMemory())
+    assert tracker.pieces == []
+
+
+def test_ignora_barris_encostados_na_parede(screens: ScreenDetector) -> None:
+    world = World((-300, -200, 300, 200))
+    for x in range(-260, 260, 40):
+        world.add_crate(x, -176, draw=False)
+        world.image[CENTER - 198 : CENTER - 154, CENTER + x - 17 : CENTER + x + 17] = BARREL
+    memory, tracker, navigator = ExplorationMemory(), BarrierTracker(screens), VisualNavigator()
+    frame = world.view()
+    tracker.search(frame, memory)
+    assert len(tracker.pieces) == 13
+    _, grid = navigator.grid_for(frame, [], [], [], world.predict(frame))
+    assert navigator.find_breach(grid, [p.box(memory) for p in tracker.pieces], True, memory) is None
+
+
+def fourth_run() -> World:
+    """Fileira de caixotes, coluna de caixotes e coluna de barris, na ordem e nas distâncias da quarta partida."""
+    world = World((-100, -530, 100, 100))
+    world.open((-1100, -530, -100, -318))
+    world.paste_real_rows("fileiras_coladas.png", -108, -320)
+    world.paste_real_rows("fileiras_em_pe.png", -210, -532)
+    barrel_column(world, -395, -520)
+    return world
+
+
+@pytest.mark.parametrize("hits_needed", [1, 2])
+def test_abre_caixotes_e_barris_em_sequencia(screens: ScreenDetector, clock: Clock, hits_needed: int) -> None:
+    world = fourth_run()
+    sim = Simulation(world, screens, clock, hits_needed)
+    assert sim.run(25, until=lambda: world.x < -500)
+    assert sim.fsm._barriers_opened >= 3 and sim.fsm._barriers_failed == 0
+
+
+def test_desiste_dos_barris_que_nao_quebram(screens: ScreenDetector, clock: Clock) -> None:
+    world = World((-900, -100, 100, 84))
+    barrel_column(world, -300, -102)
+    sim = Simulation(world, screens, clock, hits_needed=10_000)
+    sim.run(20)
+    assert sim.fsm._barriers_failed == 1
+    assert sim.breaking_seconds < 10 and sim.states[-1] != MicroState.BREAK_BARRIER
