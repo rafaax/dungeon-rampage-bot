@@ -504,6 +504,13 @@ class VisualNavigator:
         clear_radius libera as células ao redor do alvo quando o próprio alvo desenha contornos
         na máscara (caso do botão de chão, que não vem do YOLO).
         """
+        found = self._layer_to(grid, target, clear_radius)
+        return None if found is None else self._make_path(grid, *found)
+
+    def _layer_to(
+        self, grid: NavGrid, target: tuple[float, float], clear_radius: int = 0
+    ) -> tuple[np.ndarray, Cell] | None:
+        """As células bloqueadas da tentativa mais segura que alcança o alvo, e a célula dele."""
         first_row, last_row = self._playable_rows(grid)
         gx = min(max(int(target[0] * grid.cols), 0), grid.cols - 1)
         gy = min(max(int(target[1] * grid.rows), first_row), last_row)
@@ -522,7 +529,7 @@ class VisualNavigator:
             blocked[last_row + 1 :] = True
             blocked[grid.start[1], grid.start[0]] = False
             if self._reachable_from(blocked, grid.start)[gy, gx]:
-                return self._make_path(grid, blocked, (gx, gy))
+                return blocked, (gx, gy)
         return None
 
     def plan_through(self, grid: NavGrid, target: tuple[float, float]) -> NavPath | None:
@@ -558,6 +565,7 @@ class VisualNavigator:
         Passar por onde elas estão sai caro, para preferir o vão já aberto. feet indica a grade do modelo de chão.
         """
         pieces = self._piece_cells(grid, boxes, feet)
+        pieces |= self._slivers(grid.walls, pieces)
         walls = grid.walls & ~pieces
         first_row, last_row = self._playable_rows(grid)
         hud = np.ones(walls.shape, dtype=bool)
@@ -580,14 +588,67 @@ class VisualNavigator:
             loose=pieces & grid.walls if grid.loose is None else (grid.loose | pieces) & grid.walls,
         )
 
-    def _piece_cells(self, grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], feet: bool) -> np.ndarray:
+    @staticmethod
+    def _slivers(walls: np.ndarray, pieces: np.ndarray) -> np.ndarray:
+        """Colunas de uma célula que sobram ao lado das peças, com chão logo depois, quando a borda delas cai no meio
+        de uma célula. Fechariam o vão de uma barreira em pé. Um muro de verdade é mais grosso que isso."""
+        found = np.zeros_like(pieces)
+        rest = walls & ~pieces
+        found[:, 1:-1] |= rest[:, 1:-1] & pieces[:, 2:] & ~walls[:, :-2]
+        found[:, 1:-1] |= rest[:, 1:-1] & pieces[:, :-2] & ~walls[:, 2:]
+        return found
+
+    def closes_way_to(
+        self,
+        grid: NavGrid,
+        boxes: Sequence[tuple[int, int, int, int]],
+        feet: bool,
+        target: tuple[float, float],
+    ) -> bool:
+        """Só se chega a este ponto, em coordenadas normalizadas, quebrando as peças?"""
+        if not boxes or self._layer_to(self.without(grid, boxes, feet), target) is None:
+            return False
+        return not self.reaches_around(grid, boxes, feet, target)
+
+    def reaches_around(
+        self,
+        grid: NavGrid,
+        boxes: Sequence[tuple[int, int, int, int]],
+        feet: bool,
+        target: tuple[float, float],
+    ) -> bool:
+        """Há caminho até este ponto sem quebrar nada?
+
+        As peças contam como parede inteira: quem está encostado nelas as encobre e faz a grade parecer aberta.
+        """
+        pieces = self._piece_cells(grid, boxes, feet, margin=0)
+        pieces[grid.start[1], grid.start[0]] = False
+        solid = self._solid_walls(grid) | pieces
+        closed = replace(
+            grid,
+            walls=grid.walls | pieces,
+            blocked=grid.blocked | pieces,
+            blocked_solid=pieces | (grid.blocked if grid.blocked_solid is None else grid.blocked_solid),
+            loose=grid.walls & ~solid,
+            density=None if grid.density is None else np.where(pieces, 1.0, grid.density),
+        )
+        return self._layer_to(closed, target) is not None or self.plan_through(closed, target) is not None
+
+    def looks_solid(self, grid: NavGrid, box: tuple[int, int, int, int], feet: bool) -> bool:
+        """A maior parte da área desta peça ainda é parede na grade?"""
+        cells = self._piece_cells(grid, [box], feet, margin=0)
+        return not cells.any() or bool(grid.walls[cells].mean() >= 0.5)
+
+    def _piece_cells(
+        self, grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], feet: bool, margin: int = PIECE_MARGIN
+    ) -> np.ndarray:
         """Células das peças. Na vertical sobra folga, para não restar uma linha de contorno; dos lados não, para
         não abrir a parede em que a última peça encosta."""
         cells = np.zeros(grid.blocked.shape, dtype=bool)
         for box in boxes:
             x1, y1, x2, y2 = self.piece_area(box, feet)
-            top = max(0, int((y1 - self.PIECE_MARGIN) * grid.rows / VIEW_H))
-            bottom = max(0, math.ceil((y2 + self.PIECE_MARGIN) * grid.rows / VIEW_H))
+            top = max(0, int((y1 - margin) * grid.rows / VIEW_H))
+            bottom = max(0, math.ceil((y2 + margin) * grid.rows / VIEW_H))
             left, right = (max(0, round(x * grid.cols / VIEW_W)) for x in (x1, x2))
             cells[top:bottom, left:right] = True
         return cells
@@ -807,6 +868,10 @@ class VisualNavigator:
             return None
 
         memory.goal = None
+        return self.follow_route(grid, route)
+
+    def follow_route(self, grid: NavGrid, route: Sequence[tuple[float, float]]) -> NavPath | None:
+        """Caminho até um ponto adiante desta rota do rastro, relativa ao personagem."""
         # Mira longe no rastro para não seguir cada curva dele, e perto se o ponto não tem caminho
         for ahead in (6, 3, 1):
             x, y = route[min(ahead, len(route) - 1)]

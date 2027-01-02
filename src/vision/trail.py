@@ -187,10 +187,25 @@ class Trail:
             self.arrived_frames = 0
         node, behind_hazard = self.target
         self.remaining = distance[node]
+        return self._points_to(node, parent), behind_hazard
+
+    @property
+    def here(self) -> int:
+        """Ponto do rastro em que o personagem está, ou -1 no começo."""
+        return self._current
+
+    def route_to(self, node: int) -> tuple[list[Point], float] | None:
+        """Pontos do rastro até este e quanto falta andar."""
+        if self._current < 0:
+            return None
+        distance, parent = self._distances()
+        return (self._points_to(node, parent), distance[node]) if node in distance else None
+
+    def _points_to(self, node: int, parent: dict[int, int]) -> list[Point]:
         route = [node]
         while route[-1] != self._current:
             route.append(parent[route[-1]])
-        return [self.nodes[n] for n in reversed(route)], behind_hazard
+        return [self.nodes[n] for n in reversed(route)]
 
     def _distances(self) -> tuple[dict[int, float], dict[int, int]]:
         distance, parent = {self._current: 0.0}, {self._current: self._current}

@@ -1,6 +1,6 @@
 """Barreiras de caixotes: reconhecimento em recortes reais e travessia em um corredor simulado.
 
-O corredor usa os recortes de duas partidas reais, mas o chão em volta, as classes do modelo e o que o golpe quebra
+O corredor usa os recortes de partidas reais, mas o chão em volta, as classes do modelo e o que o golpe quebra
 são simulados. Isto cobre as decisões do bot, e não o alcance do golpe nem a física do jogo.
 """
 
@@ -64,6 +64,7 @@ class World:
         self.x = self.y = 0.0
         self.crates: dict[tuple[int, int], int] = {}
         self.enemies: list[Detection] = []
+        self.foes: list[tuple[int, int]] = []  # inimigos parados em um ponto do mundo
         self.open(corridor)
 
     def open(self, area: tuple[int, int, int, int]) -> None:
@@ -95,7 +96,11 @@ class World:
         return cv2.resize(strip, (320, 144), interpolation=cv2.INTER_NEAREST)
 
     def detect(self, frame: np.ndarray) -> list[Detection]:
-        return self.enemies
+        placed = [(640 + x - round(self.x), 360 + y - round(self.y)) for x, y in self.foes]
+        return self.enemies + [
+            Detection("enemy", 0.9, x - 20, y - 30, x + 20, y + 30)
+            for x, y in placed if 20 < x < 1260 and 110 < y < 610
+        ]
 
     def view(self) -> np.ndarray:
         frame = camera_view(self.image, round(self.x), round(self.y))
@@ -267,3 +272,87 @@ def test_peca_atras_do_personagem_continua_guardada(screens: ScreenDetector) -> 
     plain[240:340, 600:680] = 90
     tracker.search(plain, memory)
     assert len(tracker.pieces) == 1
+
+
+def standing_barrier(shift: int = 0) -> World:
+    """Sala da terceira partida: a única saída é à esquerda, fechada por duas colunas de caixotes."""
+    world = World((-100, -100, 100, 112))
+    world.open((-900, -100, -100, 112))
+    assert world.paste_real_rows("fileiras_em_pe.png", -210 + shift, -102) >= 9
+    return world
+
+
+@pytest.mark.parametrize("shift", range(0, 20, 4))
+def test_acha_a_passagem_em_uma_barreira_em_pe(screens: ScreenDetector, shift: int) -> None:
+    """Com a borda dos caixotes no meio de uma célula, sobrava ao lado uma coluna que fechava o vão."""
+    world = standing_barrier(shift)
+    memory, tracker, navigator = ExplorationMemory(), BarrierTracker(screens), VisualNavigator()
+    frame = world.view()
+    tracker.search(frame, memory)
+    _, grid = navigator.grid_for(frame, [], [], [], world.predict(frame))
+    goal = navigator.find_breach(grid, [p.box(memory) for p in tracker.pieces], True, memory)
+    assert goal is not None and goal[0] < -200
+
+
+def test_barreira_a_vista_vem_antes_de_voltar(screens: ScreenDetector, clock: Clock) -> None:
+    world = standing_barrier()
+    world.open((-100, -100, 100, 700))
+    sim = Simulation(world, screens, clock)
+    memory = sim.fsm.odometry.memory
+    for y in range(600, -1, -20):  # subiu até a sala, e deixou uma saída por ver no começo do caminho
+        memory.world_y = float(y)
+        memory.move(0.0, 0.0)
+        if y == 500:
+            for _ in range(20):
+                memory.trail.walk_to(0.0, 500.0)
+                memory.trail.note_frontiers({(5, 6)}, behind_hazard=False)
+    assert sim.run(15, until=lambda: world.x < -300)
+
+
+def test_volta_a_barreira_que_ficou_para_tras(screens: ScreenDetector, clock: Clock) -> None:
+    world = standing_barrier()
+    world.open((-100, -700, 100, 100))  # corredor sem saída, que ele explora primeiro
+    sim = Simulation(world, screens, clock)
+    assert sim.run(12, until=lambda: world.y < -350)
+    assert MicroState.BREAK_BARRIER not in sim.states
+    assert sim.run(25, until=lambda: world.x < -300)
+
+
+def test_desiste_da_barreira_pendente_que_nao_abre(screens: ScreenDetector, clock: Clock) -> None:
+    world = standing_barrier()
+    world.open((-100, -700, 100, 100))
+    sim = Simulation(world, screens, clock, hits_needed=10_000)
+    sim.run(50)  # vê a barreira, volta a ela, desiste e só tenta de novo depois da espera
+    assert 1 <= sim.fsm._barriers_failed <= 2
+    assert sim.breaking_seconds < 15
+
+
+def test_quebra_a_barreira_entre_ele_e_os_inimigos(screens: ScreenDetector, clock: Clock) -> None:
+    world = standing_barrier()
+    world.foes = [(-330, -20), (-400, 40)]
+    sim = Simulation(world, screens, clock)
+    assert sim.run(10, until=lambda: world.x < -200)
+    assert MicroState.BREAK_BARRIER in sim.states
+    assert sim.states.count(MicroState.CHASE) * STEP < 2
+
+
+def test_inimigo_com_caminho_livre_vem_antes_da_barreira(screens: ScreenDetector, clock: Clock) -> None:
+    world = standing_barrier()
+    world.open((-100, -400, 100, 100))
+    world.foes = [(-330, -20), (0, -230)]
+    sim = Simulation(world, screens, clock)
+    sim.run(1.5)
+    assert MicroState.BREAK_BARRIER not in sim.states and sim.states[-1] in (MicroState.CHASE, MicroState.COMBAT)
+
+
+def test_peca_encoberta_por_inimigo_continua_guardada(screens: ScreenDetector) -> None:
+    world = World((-300, -300, 300, 300))
+    world.add_crate(0, -200)
+    memory, tracker = ExplorationMemory(), BarrierTracker(screens)
+    frame = world.view()
+    tracker.search(frame, memory)
+    frame[130:190, 610:670] = 90
+    tracker.search(frame, memory, still_there=lambda box: True)
+    assert len(tracker.pieces) == 1
+    tracker.search(frame, memory, still_there=lambda box: False)
+    assert tracker.pieces == []
