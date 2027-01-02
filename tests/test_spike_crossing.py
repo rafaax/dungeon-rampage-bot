@@ -208,6 +208,18 @@ def test_placa_que_nao_alterna_so_precisa_de_uma_leitura_nova() -> None:
     assert tracker.blocks(UP, memory, 113.1) is not None
 
 
+def test_avisa_uma_vez_por_grupo_que_os_espinhos_nao_recolhem(caplog: pytest.LogCaptureFixture) -> None:
+    tracker, memory = tracker_with(SpikeTrap(0, -150)), ExplorationMemory()
+    tracker._matcher = Reader()
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    with caplog.at_level("INFO"):
+        for step in range(600):
+            tracker._frames_to_search = 2
+            if step % 100 == 99:  # a busca reconhece outra placa da mesma sala ou perde a que conhecia
+                tracker.traps = [*tracker.traps[-1:], SpikeTrap(40 * (step // 100), -150)]
+            tracker.update(frame, memory, 100 + step / 20)
+    assert sum("não recolhem" in message for message in caplog.messages) == 1
+
 
 def tracker_with(*traps: SpikeTrap) -> SpikeTracker:
     tracker = SpikeTracker(None)

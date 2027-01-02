@@ -121,6 +121,7 @@ class SpikeTracker:
         self._released: list[SpikeTrap] = []
         self._released_at = -math.inf
         self._blocking: SpikeTrap | None = None  # a placa que o fez esperar por último
+        self._announced: list[Point] = []  # onde já avisou que os espinhos não recolhem
         # Placas de um cercado que não abre jogando solo: são parede, e não algo que valha esperar
         self._sealed: Callable[[float, float], bool] = lambda x, y: False
 
@@ -166,8 +167,8 @@ class SpikeTracker:
                     trap.settled = False
                 since = min(trap.up_since for trap in group)
                 fixed = now - since >= self.FIXED_SECONDS and not any(trap.ever_down for trap in group)
-                if fixed and not all(trap.fixed for trap in group):
-                    logger.info("Espinhos que não recolhem. Contornando as placas.")
+                if fixed:
+                    self._announce_fixed(group)
                 for trap in group:
                     trap.fixed = trap.fixed or fixed
             elif read & down_now:
@@ -181,6 +182,13 @@ class SpikeTracker:
                 if longest >= self.SETTLED_SECONDS or any(trap.settled for trap in group):
                     for trap in group:
                         trap.settled = True
+
+    def _announce_fixed(self, group: list[SpikeTrap]) -> None:
+        """Avisa uma vez por lugar: as placas da mesma sala entram e saem do grupo conforme são reconhecidas."""
+        places = [(trap.x, trap.y) for trap in group]
+        if not any(math.dist(place, known) <= self.STATE_RADIUS for place in places for known in self._announced):
+            logger.info("Espinhos que não recolhem. Contornando as placas.")
+            self._announced += places
 
     def groups(self) -> list[list[SpikeTrap]]:
         """Placas separadas em grupos de encostadas."""
