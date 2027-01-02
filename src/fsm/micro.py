@@ -76,6 +76,9 @@ EXPLORE_STALL_SECONDS = 8.0
 SPIKE_WAIT_SECONDS = 12.0
 # Por quanto tempo um inimigo perto das placas adia a travessia. Um que não sai do lugar não pode fechar o caminho.
 THREAT_WAIT_SECONDS = 6.0
+# Tempo esperando sem conseguir ler as placas, encobertas pelo corpo, pelo nome ou pelo dragão, antes de sair um
+# pouco do lugar para vê-las. Cada tentativa recua por PEEK_SECONDS, reto e depois para cada lado.
+BLIND_WAIT_SECONDS, PEEK_SECONDS = 1.5, 0.35
 # Tempo voltando pelo rastro sem chegar mais perto antes de desistir daquele ponto
 BACKTRACK_STALL_SECONDS = 8.0
 BACKTRACK_MIN_PROGRESS = 30.0
@@ -244,6 +247,8 @@ class MicroFSM:
         self._combat_stuck_since: float | None = None
         self._spike_wait_since: float | None = None
         self._spike_wait_last_at: float = 0.0
+        self._peek: tuple[tuple[float, float], float] = ((0.0, 0.0), 0.0)  # recuo para ler as placas, e até quando
+        self._peeks: int = 0
         self._plate_heading: tuple[float, float] | None = None  # rumo com que entrou nas placas em que está
         self._last_hp: float = 0.0
         self._hurt_at: float = -math.inf  # última perda de vida
@@ -1090,6 +1095,11 @@ class MicroFSM:
         if wants_to_move and direction == (0.0, 0.0):
             self.controller.set_movement(0.0, 0.0)
             return True  # como diante de uma parede: sem sair do lugar, conta como travado
+        if now < self._peek[1] and self.spikes.blocks(self._peek[0], memory, now) is None:
+            self._spike_wait_last_at = now
+            self.state = MicroState.WAIT_SPIKES
+            self.controller.set_movement(*self._peek[0])
+            return False
         route = []
         if self._path is not None and self._grid is not None:
             route = [self.navigator.cell_offset(self._grid, *cell) for cell in self._path.cells[1:]]
@@ -1102,10 +1112,16 @@ class MicroFSM:
 
         if self._spike_wait_since is None or now - self._spike_wait_last_at > 1.0:
             self._spike_wait_since = now
+            self._peeks = 0
             logger.info("Espinhos à frente. Esperando recolherem.")
         self._spike_wait_last_at = now
         self.state = MicroState.WAIT_SPIKES
         back = (-direction[0], -direction[1])
+        blind = min(self.spikes.blind_for(now), now - max(self._spike_wait_since, self._peek[1]))
+        if blind >= BLIND_WAIT_SECONDS:
+            side = (0, 1, -1)[self._peeks % 3]
+            self._peeks += 1
+            self._peek = (back[0] - back[1] * side, back[1] + back[0] * side), now + PEEK_SECONDS
         # Perto demais, o próprio corpo encobre a placa e o estado dela nunca seria lido
         if self.spikes.too_close(distance, direction) and self.spikes.blocks(back, memory, now) is None:
             self.controller.set_movement(*back)
