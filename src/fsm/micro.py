@@ -533,12 +533,12 @@ class MicroFSM:
             memory.report_failure(*offset, count=count)
 
     def _find_barrier(self, frame: np.ndarray, grid: NavGrid, now: float) -> bool:
-        """Sem área nova alcançável, procura peças quebráveis que fechem o caminho. Devolve se achou."""
+        """Sem área nova alcançável, procura peças quebráveis que fechem o caminho. Devolve se achou.
+
+        Uma barreira à vista vem antes de voltar a um ponto distante.
+        """
         memory = self.odometry.memory
-        trail = memory.trail
-        # Um ponto de retorno aqui mesmo não leva a lugar nenhum: o que falta ver está depois da barreira
-        returning = trail.target is not None and trail.remaining > trail.ARRIVAL_RADIUS
-        if memory.goal is not None or returning or now < self._ignore_barriers_until:
+        if memory.goal is not None or now < self._ignore_barriers_until:
             return False
         self._breach_searches += 1
         if self._breach_searches % BARRIER_SEARCH_FRAMES:

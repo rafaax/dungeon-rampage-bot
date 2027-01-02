@@ -289,6 +289,21 @@ def test_acha_a_passagem_em_uma_barreira_em_pe(screens: ScreenDetector, shift: i
     assert goal is not None and goal[0] < -200
 
 
+def test_barreira_a_vista_vem_antes_de_voltar(screens: ScreenDetector, clock: Clock) -> None:
+    world = standing_barrier()
+    world.open((-100, -100, 100, 700))
+    sim = Simulation(world, screens, clock)
+    memory = sim.fsm.odometry.memory
+    for y in range(600, -1, -20):  # subiu até a sala, e deixou uma saída por ver no começo do caminho
+        memory.world_y = float(y)
+        memory.move(0.0, 0.0)
+        if y == 500:
+            for _ in range(20):
+                memory.trail.walk_to(0.0, 500.0)
+                memory.trail.note_frontiers({(5, 6)}, behind_hazard=False)
+    assert sim.run(15, until=lambda: world.x < -300)
+
+
 def test_peca_encoberta_por_inimigo_continua_guardada(screens: ScreenDetector) -> None:
     world = World((-300, -300, 300, 300))
     world.add_crate(0, -200)
