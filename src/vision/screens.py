@@ -37,6 +37,9 @@ CLICKABLE = {
     "town_battle_btn", "dungeon_confirm_battle", "friends_only_unchecked", "exit_to_town_btn", "victory_continue_btn",
 }
 
+# Procurados na tela toda sem as cores, o que é bem mais rápido. Quem usa confere depois com score_near, em cores.
+GRAY_SEARCH = {"crate"}
+
 
 class ScreenDetector:
     """Identifica a tela atual do jogo por template matching em resolução canônica."""
@@ -146,6 +149,8 @@ class ScreenDetector:
         if template is None:
             return []
         search_area = cv2.resize(frame, self.canonical_size, interpolation=cv2.INTER_AREA)
+        if name in GRAY_SEARCH:
+            search_area, template = (cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) for image in (search_area, template))
         scores = cv2.matchTemplate(search_area, template, cv2.TM_CCOEFF_NORMED)
         th, tw = template.shape[:2]
         found = []
