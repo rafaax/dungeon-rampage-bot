@@ -71,7 +71,7 @@ def test_ponte_encoberta_acompanha_o_personagem() -> None:
     for _ in range(20):
         boxes = tracker.update(FRAME, memory)
     assert boxes == [(390, 340, 610, 418)]
-    assert finder.calls == 3  # a busca não roda em todo frame
+    assert finder.calls == 2  # a busca não roda em todo frame
 
     tracker.reset()
     assert tracker.update(FRAME, memory) == []
@@ -85,6 +85,11 @@ def test_mesma_ponte_so_corrige_a_posicao() -> None:
         for _ in range(PassageTracker.SEARCH_INTERVAL_FRAMES):
             boxes = tracker.update(FRAME, memory)
     assert boxes == [(210, 350, 430, 428)]
+
+
+def test_todos_os_tipos_cabem_no_intervalo_de_busca() -> None:
+    """Um tipo que ficasse fora do intervalo nunca seria procurado durante a partida."""
+    assert (len(PassageTracker.KINDS) - 1) * PassageTracker.SEARCH_SPACING < PassageTracker.SEARCH_INTERVAL_FRAMES
 
 
 def test_sem_detector_de_telas_nao_ha_pontes() -> None:
