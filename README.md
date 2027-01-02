@@ -22,7 +22,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `spikes.py`: armadilhas de espinhos, atravessadas só com os espinhos recolhidos e com tempo de chegar ao outro
     lado. As que nunca recolhem valem como parede.
   - `switches.py`: botões de chão. Pisa no que está sozinho na sala e ignora o par, que exige dois jogadores.
-  - `barriers.py`: obstáculos quebráveis, como caixotes. Sem área nova alcançável, ou com inimigos só do outro lado, o bot golpeia os que fecham o caminho. A barreira que ele viu e não abriu fica guardada, e ele volta a ela antes de cruzar espinhos.
+  - `barriers.py`: obstáculos quebráveis: caixotes e barris, menos os de caveira em chamas. Sem área nova alcançável, ou com inimigos só do outro lado, o bot golpeia os que fecham o caminho. A barreira que ele viu e não abriu fica guardada, e ele volta a ela antes de cruzar espinhos.
   - `decoys.py`: descarta enfeites que o detector confunde com inimigos, como pilhas de caveiras.
   - `fire.py`: lançadores de fogo e a faixa que o jato alcança.
   - `exit_gate.py`: portão da caveira, a saída que conclui a fase depois do chefe.
@@ -33,6 +33,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
 - `src/fsm/`:
   - `macro.py`: fluxo fora de combate (cidade, seleção de dungeon, voltar fase em caso de mortes consecutivas, avançar fase após farm).
   - `micro.py`: fluxo em combate (atacar com `J`/`K`/`L`, recuar/curar com `1`/`2`, coletar loot, ignorar itens que não somem ao toque, explorar e contornar obstáculos).
+  - `demolition.py`: barris explosivos, de caveira em chamas. Se um deles pode abrir o caminho, o bot golpeia, recua, espera a explosão e passa.
   - `session.py`: limite de partidas ou de tempo da sessão.
 - `src/input/`: comandos de teclado e mouse, com proteção de *kill switch* (`F12`).
   - `focused.py` e `mouse.py`: pelo teclado (`pydirectinput`) e pelo mouse do Windows (`SendInput`), com o jogo em foco.
