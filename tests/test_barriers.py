@@ -64,6 +64,7 @@ class World:
         self.x = self.y = 0.0
         self.crates: dict[tuple[int, int], int] = {}
         self.enemies: list[Detection] = []
+        self.foes: list[tuple[int, int]] = []  # inimigos parados em um ponto do mundo
         self.open(corridor)
 
     def open(self, area: tuple[int, int, int, int]) -> None:
@@ -95,7 +96,11 @@ class World:
         return cv2.resize(strip, (320, 144), interpolation=cv2.INTER_NEAREST)
 
     def detect(self, frame: np.ndarray) -> list[Detection]:
-        return self.enemies
+        placed = [(640 + x - round(self.x), 360 + y - round(self.y)) for x, y in self.foes]
+        return self.enemies + [
+            Detection("enemy", 0.9, x - 20, y - 30, x + 20, y + 30)
+            for x, y in placed if 20 < x < 1260 and 110 < y < 610
+        ]
 
     def view(self) -> np.ndarray:
         frame = camera_view(self.image, round(self.x), round(self.y))
@@ -320,6 +325,24 @@ def test_desiste_da_barreira_pendente_que_nao_abre(screens: ScreenDetector, cloc
     sim.run(50)  # vê a barreira, volta a ela, desiste e só tenta de novo depois da espera
     assert 1 <= sim.fsm._barriers_failed <= 2
     assert sim.breaking_seconds < 15
+
+
+def test_quebra_a_barreira_entre_ele_e_os_inimigos(screens: ScreenDetector, clock: Clock) -> None:
+    world = standing_barrier()
+    world.foes = [(-330, -20), (-400, 40)]
+    sim = Simulation(world, screens, clock)
+    assert sim.run(10, until=lambda: world.x < -200)
+    assert MicroState.BREAK_BARRIER in sim.states
+    assert sim.states.count(MicroState.CHASE) * STEP < 2
+
+
+def test_inimigo_com_caminho_livre_vem_antes_da_barreira(screens: ScreenDetector, clock: Clock) -> None:
+    world = standing_barrier()
+    world.open((-100, -400, 100, 100))
+    world.foes = [(-330, -20), (0, -230)]
+    sim = Simulation(world, screens, clock)
+    sim.run(1.5)
+    assert MicroState.BREAK_BARRIER not in sim.states and sim.states[-1] in (MicroState.CHASE, MicroState.COMBAT)
 
 
 def test_peca_encoberta_por_inimigo_continua_guardada(screens: ScreenDetector) -> None:

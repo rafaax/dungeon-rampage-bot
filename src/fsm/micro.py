@@ -137,7 +137,7 @@ class Breach:
     hits: int = 0  # desde que avançou pela última vez
     frames: int = 0
     lost_frames: int = 0
-    known: bool = False  # o destino pode estar em área já vista: o de uma barreira pendente
+    known: bool = False  # o destino pode estar em área já vista: um inimigo ou o de uma barreira pendente
     doubts: int = 0  # conferências seguidas em que as peças pareceram não fechar nada
     # Definidos ao encostar: uma das 4 direções e as peças que estão na frente dele
     heading: tuple[float, float] | None = None
@@ -256,6 +256,8 @@ class MicroFSM:
         self._returning_at: float = 0.0  # última vez em que voltava a uma barreira pendente
         self._breach_searches: int = 0
         self._breach_votes: int = 0
+        self._enemy_searches: int = 0
+        self._enemies_behind: bool = False  # na última busca, só se chegava aos inimigos quebrando a barreira
         self._ignore_barriers_until: float = 0.0
         self._onward: tuple[tuple[float, float], float] = ((0.0, 0.0), 0.0)  # direção depois da barreira, até quando
         self._unstuck_phase_until: float = 0.0
@@ -408,6 +410,12 @@ class MicroFSM:
             moving = self.controller.set_movement(sx, sy)
             self._check_stuck(shift, moving, (sx, sy))
             return
+
+        # Inimigos que só se alcançam através de caixotes: abre passagem em vez de empurrá-los
+        if enemies and self._barrier_before(enemies, frame, grid, now):
+            assert self._breach is not None
+            if self._cross_barrier(self._breach, frame, shift, grid, now):
+                return
 
         # 3. Inimigos visíveis: primeiro PERSEGUE (sem bater no ar), só ATACA dentro do alcance
         if enemies:
@@ -589,6 +597,37 @@ class MicroFSM:
         # Só o modelo de chão distingue uma peça encoberta de uma que quebrou
         still_there = partial(self.navigator.looks_solid, grid, feet=True) if self._floor_seen else None
         self.barriers.search(frame, self.odometry.memory, still_there)
+
+    def _barrier_before(self, enemies: list[Detection], frame: np.ndarray, grid: NavGrid, now: float) -> bool:
+        """Os inimigos só se alcançam quebrando uma barreira? Nesse caso, deixa a travessia dela em curso."""
+        memory, (h, w) = self.odometry.memory, frame.shape[:2]
+        if now < self._ignore_barriers_until:
+            return False
+        ordered = sorted(enemies, key=lambda e: math.hypot(e.center[0] - w // 2, e.center[1] - h // 2))
+        if math.hypot(ordered[0].center[0] - w // 2, ordered[0].center[1] - h // 2) <= w * MELEE_RATIO:
+            return False
+        crossing = self._breach is not None and now - self._breach.last_at <= INTERRUPTED_SECONDS
+        self._enemy_searches += 1
+        if self._enemy_searches % BARRIER_SEARCH_FRAMES:
+            return crossing and self._enemies_behind
+        self._search_pieces(frame, grid)
+        boxes = [piece.box(memory) for piece in self.barriers.pieces]
+        targets = [(enemy.center[0] / w, enemy.center[1] / h) for enemy in ordered[:4]]
+        feet = self._floor_seen
+        behind = None
+        if boxes and not any(self.navigator.reaches_around(grid, boxes, feet, target) for target in targets):
+            behind = next((t for t in targets if self.navigator.closes_way_to(grid, boxes, feet, t)), None)
+        confirmed, self._enemies_behind = self._enemies_behind, behind is not None
+        if behind is None:
+            return False
+        if crossing:
+            return True
+        if not confirmed:
+            return False  # não muda de plano por algo visto uma vez só
+        x, y = (behind[0] - 0.5) * VIEW_W, (behind[1] - 0.5) * VIEW_H
+        self._breach = Breach((memory.world_x + x, memory.world_y + y), progress_at=now, last_at=now, known=True)
+        logger.info("Inimigos atrás de obstáculos quebráveis. Indo abrir passagem.")
+        return True
 
     def _is_closed(self, goal: tuple[float, float], grid: NavGrid) -> bool:
         """Este ponto do mapa só se alcança quebrando as peças conhecidas?"""
