@@ -1,4 +1,4 @@
-"""Arco cinza que um botão de chão abre: a grade fechada e a aberta.
+"""Arco cinza que um botão de chão abre: a grade fechada, a aberta e a sequência botão, arco e caixotes.
 
 Os recortes do arco são de uma partida real. O chão em volta, as classes do modelo e a física são simulados: isto
 cobre as decisões do bot, e não o movimento do jogo.
@@ -10,12 +10,13 @@ import cv2
 import numpy as np
 import pytest
 
+from src.fsm.states import MicroState
 from src.vision.floor import FLOOR, WALL
 from src.vision.navigator import NavGrid, VisualNavigator
 from src.vision.odometry import ExplorationMemory
 from src.vision.passages import GRAY_ARCH, PassageTracker
 from src.vision.screens import ScreenDetector
-from tests.test_barriers import CENTER, World, screens  # noqa: F401
+from tests.test_barriers import CENTER, Clock, Simulation, World, clock, screens  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 CLOSED, OPEN = (
@@ -48,6 +49,12 @@ class ArchWorld(World):
         self.is_open = True
         self._draw(OPEN)
         self.classes[self.gate] = FLOOR
+
+    def add_crate_rows(self, rows: int = 3) -> None:
+        """Fileiras logo depois do arco, na distância da partida."""
+        for row in range(rows):
+            for x in range(-80, 81, 40):
+                self.add_crate(x, self.arch_y - 89 - 48 * row)
 
     def predict(self, frame: np.ndarray) -> np.ndarray:
         classes = super().predict(frame).copy()
@@ -104,3 +111,37 @@ def test_grade_fechada_em_outro_arco_nao_herda_a_aberta(screens: ScreenDetector)
     top, left = CENTER + 150 - ARCH_IN_CROP[1], CENTER - ARCH_IN_CROP[0]
     world.image[top : top + h, left : left + w] = CLOSED
     assert len(read(world, tracker, memory)[0]) == len(GRAY_ARCH.areas)
+
+
+def test_pisa_no_botao_passa_pelo_arco_e_abre_os_caixotes(
+    screens: ScreenDetector, clock: Clock  # noqa: F811
+) -> None:
+    world = ArchWorld(arch_y=-462, switch_y=-290)  # distâncias da partida
+    world.add_crate_rows()
+    sim = Simulation(world, screens, clock)
+    assert sim.run(15, until=lambda: MicroState.BREAK_BARRIER in sim.states)
+    assert world.is_open
+    assert sim.run(25, until=lambda: world.y < world.arch_y - 300)
+
+
+def test_sem_reconhecer_o_arco_fica_na_primeira_sala(
+    screens: ScreenDetector, clock: Clock, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    monkeypatch.setattr(PassageTracker, "KINDS", tuple(k for k in PassageTracker.KINDS if k is not GRAY_ARCH))
+    world = ArchWorld(arch_y=-462, switch_y=-290)
+    assert not Simulation(world, screens, clock).run(12, until=lambda: world.y < world.arch_y)
+    assert world.is_open
+
+
+def test_nao_empurra_a_grade_que_nao_abriu(screens: ScreenDetector, clock: Clock) -> None:  # noqa: F811
+    world = ArchWorld(arch_y=-300)
+    world.add_crate_rows()
+    sim = Simulation(world, screens, clock)
+    pushing = 0
+    for _ in range(200):
+        before = world.y
+        sim.step()
+        pushing += sim.controller.direction[1] < 0 and world.y == before
+    assert sim.fsm.passages.update(world.view(), sim.fsm.odometry.memory, search_all=True) == []
+    assert MicroState.BREAK_BARRIER not in sim.states
+    assert pushing <= 20  # um segundo em dez
