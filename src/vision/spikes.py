@@ -4,7 +4,7 @@ O contorno da placa é tão forte quanto o de um muro, e uma fileira delas fecha
 Aqui a placa conta como chão, e quem impede o passo com os espinhos para cima é o blocks().
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import math
 from typing import Protocol
@@ -15,6 +15,7 @@ from src.vision.floor import SPIKES, STRIP_BOTTOM, STRIP_TOP
 from src.vision.odometry import VIEW_H, VIEW_W, ExplorationMemory
 
 Box = tuple[int, int, int, int]  # x1, y1, x2, y2 em pixels do frame
+Point = tuple[float, float]
 Match = tuple[float, float, float]  # centro x, centro y (na tela 1280x720) e semelhança
 
 
@@ -34,6 +35,7 @@ class SpikeTrap:
     down_since: float = -math.inf  # início da sequência atual de leituras com eles recolhidos
     up_at: float = -math.inf  # última vez em que foi vista com os espinhos para cima
     saw_it_lower: bool = False  # a sequência atual começou com os espinhos descendo à vista
+    down_length: float | None = None  # quanto durou o período abaixado, quando visto do começo ao fim
     misses: int = 0
     deduced: bool = False  # só o modelo de chão a vê, encostada em outra que o template reconhece
 
@@ -61,14 +63,22 @@ class SpikeTracker:
     DOWN_VALID_SECONDS = 0.3
     # Enquanto os espinhos descem, por uns 0.2 s a placa não se parece com nenhum dos dois estados
     LOWERING_SECONDS = 0.8
-    # Só começa a atravessar logo depois de ver a placa recolher, para ter a janela inteira. Se ela já
-    # estava recolhida quando apareceu, não se sabe quanto falta: espera o próximo ciclo ou que ela fique
-    # assim por muito tempo, sinal de que não alterna.
-    # Medido no jogo: cerca de 2 s em cada estado.
-    FRESH_SECONDS, SETTLED_SECONDS = 0.6, 3.0
-    # Duração de uma travessia liberada. Durante ela o corpo encobre a placa e não dá para reler o
-    # estado, mas ver os espinhos subirem cancela na hora.
-    CROSSING_SECONDS = 2.0
+    # Só começa a atravessar se viu a placa recolher e o que resta do período abaixado dá para chegar ao outro
+    # lado. Se ela já estava recolhida quando apareceu, não se sabe quanto falta: espera o próximo ciclo ou que ela
+    # fique assim por muito tempo, sinal de que não alterna.
+    # Medido em partidas gravadas: de 1.2 a 2.8 s abaixados e de 1.6 a 3.2 s levantados. Antes de medir o período da
+    # placa, supõe o menor.
+    SHORTEST_DOWN, SETTLED_SECONDS = 1.2, 3.1
+    SPEED = 150.0  # do personagem, em pixels por segundo; a mediana medida em linha reta é 156
+    # Faixa que não dá para cruzar inteira em nenhum ciclo: sai neste tempo depois de ela recolher, para pisar o
+    # mínimo possível com os espinhos para cima
+    FRESH_SECONDS = 0.25
+    # Folga além do tempo de percurso em que uma travessia liberada continua valendo. Durante ela o corpo encobre a
+    # placa e não dá para reler o estado, mas ver os espinhos subirem cancela na hora.
+    CROSSING_SLACK = 0.5
+    MAX_CROSSING = 600  # até onde procurar o fim das placas
+    MIN_REFUGE = 24  # vão entre duas fileiras, já sem as margens, em que dá para parar e esperar
+    THREAT_RADIUS = 130  # um inimigo a esta distância do percurso pode prendê-lo em cima das placas
     SEARCH_INTERVAL_FRAMES = 5
     SAME_TRAP_RADIUS = 20
     MAX_MISSES = 4
@@ -80,11 +90,12 @@ class SpikeTracker:
     # Os pés ficam abaixo do centro da tela. Folga em volta da placa.
     FEET_Y = 25
     MARGIN = 12
-    # Distância em que ele para antes da placa, e abaixo da qual recua, para o corpo não a encobrir.
-    # Subindo é maior, porque o nome flutua acima da cabeça.
-    # A 150 px/s, cada 15 px a mais custam 0.1 s dos 2 s que a placa fica recolhida.
-    STOP_DISTANCE, BACK_OFF_DISTANCE = 75, 45
-    STOP_DISTANCE_UP, BACK_OFF_DISTANCE_UP = 100, 75
+    # Distância em que ele passa a esperar antes da placa, até onde ainda chega mais perto, e abaixo da qual recua,
+    # para o corpo não a encobrir. Subindo é maior, porque o nome flutua acima da cabeça.
+    # A 150 px/s, cada 15 px a mais custam 0.1 s, e a placa pode ficar só 1.2 s recolhida. Nas gravações, a 75 px o
+    # estado ainda é lido em mais de 80% dos frames.
+    STOP_DISTANCE, WAIT_DISTANCE, BACK_OFF_DISTANCE = 75, 60, 45
+    STOP_DISTANCE_UP, WAIT_DISTANCE_UP, BACK_OFF_DISTANCE_UP = 100, 84, 70
 
     def __init__(self, matcher: TrapMatcher | None) -> None:
         self._matcher = matcher
@@ -93,7 +104,10 @@ class SpikeTracker:
     def reset(self) -> None:
         self.traps: list[SpikeTrap] = []
         self._frames_to_search = 0
-        self._crossing_until = -math.inf  # travessia já liberada até este instante
+        # Travessia já liberada: até que instante e por quais placas
+        self._crossing_until = -math.inf
+        self._released: list[SpikeTrap] = []
+        self._released_at = -math.inf
         # Placas de um cercado que não abre jogando solo: são parede, e não algo que valha esperar
         self._sealed: Callable[[float, float], bool] = lambda x, y: False
 
@@ -129,6 +143,9 @@ class SpikeTracker:
             read = {id(trap) for trap in group}
             if read & up_now:
                 for trap in group:
+                    if trap.saw_it_lower and now - trap.down_at <= self.DOWN_VALID_SECONDS:
+                        # Uma leitura que falhou no meio faz o período parecer menor, nunca maior
+                        trap.down_length = max(trap.down_length or 0.0, trap.down_at - trap.down_since)
                     trap.up_at = now
                     trap.down_at = -math.inf
             elif read & down_now:
@@ -211,10 +228,20 @@ class SpikeTracker:
                 ))
         return found
 
-    def blocks(self, direction: tuple[float, float], memory: ExplorationMemory, now: float) -> float | None:
+    def blocks(
+        self,
+        direction: tuple[float, float],
+        memory: ExplorationMemory,
+        now: float,
+        route: Sequence[Point] = (),
+        threats: Sequence[Point] = (),
+    ) -> float | None:
         """Distância até a primeira placa perigosa nesta direção, ou None se dá para andar.
 
-        Quem já está em cima de uma placa nunca é parado: o lugar mais perigoso para esperar é ali.
+        Quem já está em cima de uma placa nunca é parado: o lugar mais perigoso para esperar é ali. Só na margem dela,
+        ainda dá para não entrar.
+        route é o caminho planejado, que diz até onde vão as placas, e threats, os inimigos: os dois em pontos
+        relativos ao personagem. Não começa a travessia com um inimigo perto do percurso.
         """
         norm = math.hypot(*direction)
         traps = self._active()
@@ -222,13 +249,16 @@ class SpikeTracker:
             return None
         ux, uy = direction[0] / norm, direction[1] / norm
         feet_x, feet_y = memory.world_x, memory.world_y + self.FEET_Y
-        if any(self._touches(trap, feet_x, feet_y) for trap in traps):
+        if any(self._is_on(trap, feet_x, feet_y) for trap in traps):
             return None
+        beside = {id(trap) for trap in traps if self._touches(trap, feet_x, feet_y)}
         for distance in range(0, self._by_direction(uy, self.STOP_DISTANCE, self.STOP_DISTANCE_UP) + 1, 6):
             x, y = feet_x + ux * distance, feet_y + uy * distance
             for trap in traps:
-                if self._touches(trap, x, y) and not self._can_cross(trap, now):
-                    return float(distance)
+                reached = self._is_on(trap, x, y) if id(trap) in beside else self._touches(trap, x, y)
+                if reached and not self._is_released(trap, now):
+                    if not self._can_cross(trap, now, (ux, uy), (feet_x, feet_y), route, threats):
+                        return float(distance)
         return None
 
     def is_clear(self, memory: ExplorationMemory) -> bool:
@@ -236,27 +266,117 @@ class SpikeTracker:
         feet_x, feet_y = memory.world_x, memory.world_y + self.FEET_Y
         return not any(self._touches(trap, feet_x, feet_y) for trap in self.traps)
 
+    def on_plate(self, memory: ExplorationMemory, margin: bool = False) -> bool:
+        """Os pés estão em cima de uma placa que pode subir, ou com margin, encostados nela?"""
+        inside = self._touches if margin else self._is_on
+        return any(inside(trap, memory.world_x, memory.world_y + self.FEET_Y) for trap in self._active())
+
+    def finish_crossing(self) -> None:
+        """Saiu das placas. Pisar nelas de novo, mesmo logo em seguida, precisa de outra liberação."""
+        self._crossing_until = -math.inf
+
     def too_close(self, distance: float, direction: tuple[float, float]) -> bool:
         """A placa está tão perto que o próprio corpo impede de ler o estado dela?"""
         uy = direction[1] / (math.hypot(*direction) or 1.0)
         return distance < self._by_direction(uy, self.BACK_OFF_DISTANCE, self.BACK_OFF_DISTANCE_UP)
 
+    def too_far(self, distance: float, direction: tuple[float, float]) -> bool:
+        """Dá para esperar mais perto? Cada passo a menos conta quando a placa fica pouco tempo recolhida."""
+        uy = direction[1] / (math.hypot(*direction) or 1.0)
+        return distance > self._by_direction(uy, self.WAIT_DISTANCE, self.WAIT_DISTANCE_UP)
+
     @staticmethod
     def _by_direction(uy: float, sideways: int, upwards: int) -> int:
         return upwards if uy < -0.5 else sideways
 
-    def _can_cross(self, trap: SpikeTrap, now: float) -> bool:
-        if now <= self._crossing_until:
-            # Já começou: parar no meio é o pior lugar. Só uma placa vista subindo à frente o detém, e não uma
-            # encoberta pelo corpo ou recém-reconhecida.
-            return now - trap.up_at > self.DOWN_VALID_SECONDS
-        if now - trap.down_at > self.DOWN_VALID_SECONDS:
+    def _is_released(self, trap: SpikeTrap, now: float) -> bool:
+        """Faz parte da travessia em curso? Parar no meio é o pior lugar.
+
+        Só uma placa vista subindo à frente o detém, e não uma encoberta pelo corpo ou recém-reconhecida ao lado das
+        outras. A fileira seguinte, depois de um vão, precisa da própria liberação.
+        """
+        if now > self._crossing_until or trap.up_at > self._released_at:
             return False
-        down_for = now - trap.down_since
-        if down_for < self.SETTLED_SECONDS and not (trap.saw_it_lower and down_for <= self.FRESH_SECONDS):
+        reach = self.SPACING + self.MARGIN
+        return any(math.dist((t.x, t.y), (trap.x, trap.y)) <= reach for t in self._released)
+
+    def _can_cross(
+        self,
+        first: SpikeTrap,
+        now: float,
+        heading: Point = (0.0, 0.0),
+        feet: Point = (0.0, 0.0),
+        route: Sequence[Point] = (),
+        threats: Sequence[Point] = (),
+    ) -> bool:
+        """Libera a travessia que começa nesta placa, se ela recolheu e dá tempo de chegar ao outro lado."""
+        if now - first.down_at > self.DOWN_VALID_SECONDS:
             return False
-        self._crossing_until = now + self.CROSSING_SECONDS
+        line = [(heading[0] * d, heading[1] * d) for d in range(0, self.MAX_CROSSING + 1, 6)]
+        length, traps, walked = self._stretch(line, feet)
+        if route:
+            by_route = self._stretch(self._points_along(route), feet)
+            if by_route[1]:
+                length, traps, walked = by_route
+        if first not in traps:
+            traps.append(first)
+        if any(now - trap.down_at > self.DOWN_VALID_SECONDS for trap in traps):
+            return False
+        if any(math.dist(threat, point) <= self.THREAT_RADIUS for threat in threats for point in walked[::4]):
+            return False
+        down_for = max(now - trap.down_since for trap in traps)
+        known = [trap.down_length for trap in traps if trap.down_length is not None]
+        needed = length / self.SPEED
+        if down_for < max([self.SETTLED_SECONDS, *known]):
+            if not all(trap.saw_it_lower for trap in traps):
+                return False
+            total = max(self.SHORTEST_DOWN, min(known, default=0.0))
+            too_long = bool(known) and needed > total
+            if down_for > self.FRESH_SECONDS if too_long else down_for + needed > total:
+                return False
+        self._crossing_until = now + needed + self.CROSSING_SLACK
+        self._released, self._released_at = traps, now
         return True
+
+    def _stretch(self, line: Sequence[Point], feet: Point) -> tuple[float, list[SpikeTrap], list[Point]]:
+        """Do personagem até sair das primeiras placas desta linha: distância, placas pisadas e pontos do percurso.
+
+        Duas fileiras separadas por um vão em que não cabe esperar contam como uma só.
+        """
+        active, traps, walked = self._active(), [], []
+        length = gap = total = 0.0
+        last = (0.0, 0.0)
+        for x, y in line:
+            step = math.dist(last, (x, y))
+            last = x, y
+            total += step
+            walked.append(last)
+            touched = [trap for trap in active if self._touches(trap, feet[0] + x, feet[1] + y)]
+            if touched:
+                traps += [trap for trap in touched if all(trap is not other for other in traps)]
+                length, gap = total, 0.0
+            elif traps:
+                gap += step
+                if gap >= self.MIN_REFUGE:
+                    break
+        # As margens são folga, e não placa
+        return max(0.0, length - self.MARGIN), traps, walked
+
+    @staticmethod
+    def _points_along(route: Sequence[Point], spacing: float = 6.0) -> list[Point]:
+        """Pontos a cada spacing ao longo de um caminho que começa no personagem."""
+        points, last = [(0.0, 0.0)], (0.0, 0.0)
+        for target in route:
+            steps = math.ceil(math.dist(last, target) / spacing)
+            points += [
+                (last[0] + (target[0] - last[0]) * i / steps, last[1] + (target[1] - last[1]) * i / steps)
+                for i in range(1, steps + 1)
+            ]
+            last = target
+        return points
+
+    def _is_on(self, trap: SpikeTrap, x: float, y: float) -> bool:
+        return abs(x - trap.x) <= self.HALF_W and abs(y - trap.y) <= self.HALF_H
 
     def _touches(self, trap: SpikeTrap, x: float, y: float) -> bool:
         return abs(x - trap.x) <= self.HALF_W + self.MARGIN and abs(y - trap.y) <= self.HALF_H + self.MARGIN
