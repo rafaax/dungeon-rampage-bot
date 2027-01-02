@@ -285,6 +285,7 @@ class MicroFSM:
         if self._route is not None:
             self.navigator.mark_route(grid, self._route - (memory.world_x, memory.world_y))
 
+        self.navigator.note_access(grid, memory)
         enemies = self._within_reach(enemies, grid, (w, frame.shape[0]), now)
         if enemies:
             self._enemy_seen_at = now

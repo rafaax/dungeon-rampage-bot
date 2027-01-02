@@ -848,6 +848,25 @@ class VisualNavigator:
         useful = np.append(labels[self._on_border(grid, cols, rows)], labels[grid.start[1], grid.start[0]])
         return (grid.blocked & ~hazard) | ((labels > 0) & ~np.isin(labels, useful))
 
+    def note_access(self, grid: NavGrid, memory: ExplorationMemory, landed: bool = False) -> None:
+        """Diz à memória o que está à vista mas só se alcança cruzando espinhos, para não contar como visitado.
+
+        landed indica que ele acabou de cruzá-los.
+        """
+        if grid.hazard is None or not (grid.hazard.any() or memory.has_spikes_ahead):
+            return
+        solid = self._solid_walls(grid).copy()
+        solid[grid.start[1], grid.start[0]] = False
+        # Com folga, para uma fresta entre a última placa e a parede não parecer uma passagem
+        spikes = cv2.dilate(grid.hazard.astype(np.uint8), self._inflate_kernel) > 0
+        spikes[grid.start[1], grid.start[0]] = False
+        free = self._reachable_from(solid | spikes, grid.start)
+        behind = self._reachable_from(solid & ~grid.hazard, grid.start) & ~free & ~spikes
+        rows, cols = np.indices(free.shape)
+        memory.note_access(
+            self.cell_offset(grid, cols[free], rows[free]), self.cell_offset(grid, cols[behind], rows[behind]), landed
+        )
+
     def _note_new_cells(
         self,
         grid: NavGrid,

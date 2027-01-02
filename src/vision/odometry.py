@@ -87,10 +87,13 @@ class ExplorationMemory:
     FAILURE_RADIUS = 120
     BUMP_REACH = 45  # distância do centro do personagem ao obstáculo em que ele bateu
     MAX_BUMPS = 40
+    # Frames seguidos com acesso livre até um bloco deixar de contar como atrás de espinhos
+    MIN_FREE_FRAMES = 5
 
     def __init__(self) -> None:
         self._visits = np.zeros((self.TILES, self.TILES), dtype=np.uint16)
         self._failures = np.zeros_like(self._visits)
+        self._seen = np.zeros(self._visits.shape, dtype=bool)
         self.trail = Trail()
         self.reset()
 
@@ -99,6 +102,9 @@ class ExplorationMemory:
         self.world_y = 0.0
         self._visits.fill(0)
         self._failures.fill(0)
+        self._seen.fill(False)
+        # Blocos atrás de espinhos ainda não cruzados, e há quantos frames seguidos parecem ter acesso livre
+        self._behind_spikes: dict[tuple[int, int], int] = {}
         self.trail.reset()
         self._footprint: set[tuple[int, int]] = set()
         self._marked_at: tuple[float, float] | None = None
@@ -118,11 +124,49 @@ class ExplorationMemory:
             return
         self._marked_at = (self.world_x, self.world_y)
         footprint = self._tiles_around(self.world_x, self.world_y, self.VISIT_RADIUS)
+        for tile in footprint:
+            self._seen[tile] = True
+        # Ver o outro lado dos espinhos não é ter ido lá
+        footprint -= self._behind_spikes.keys()
         # Bloco que já estava no alcance faz parte da mesma passagem e não conta de novo
         for tile in footprint - self._footprint:
             self.discovered += int(self._visits[tile] == 0)
             self._visits[tile] += 1
         self._footprint = footprint
+
+    @property
+    def has_spikes_ahead(self) -> bool:
+        """Há área conhecida só por cima de espinhos ainda não cruzados?"""
+        return bool(self._behind_spikes)
+
+    def note_access(
+        self, free: tuple[np.ndarray, np.ndarray], behind: tuple[np.ndarray, np.ndarray], landed: bool = False
+    ) -> None:
+        """Separa os blocos com acesso livre dos que só se alcançam cruzando espinhos.
+
+        Recebe a posição das células de cada tipo, relativa ao personagem. Um bloco é do tipo que tem mais células.
+        Com landed, que é logo depois de uma travessia, o acesso livre vale na hora.
+        """
+        free_cells, behind_cells = self._cells_per_tile(*free), self._cells_per_tile(*behind)
+        for tile, count in behind_cells.items():
+            if count > free_cells.get(tile, 0):
+                self._behind_spikes[tile] = 0
+        # Uma falha de poucos frames no reconhecimento das placas não abre o caminho
+        for tile in [t for t in self._behind_spikes if free_cells.get(t, 0) >= max(1, behind_cells.get(t, 0))]:
+            self._behind_spikes[tile] += 1
+            if landed or self._behind_spikes[tile] >= self.MIN_FREE_FRAMES:
+                del self._behind_spikes[tile]
+        if landed:
+            self._marked_at = None
+            self.move(0.0, 0.0)
+
+    def _cells_per_tile(self, offsets_x: np.ndarray, offsets_y: np.ndarray) -> dict[tuple[int, int], int]:
+        half = self.TILES // 2
+        cols = np.floor((self.world_x + offsets_x) / self.TILE).astype(np.int64) + half
+        rows = np.floor((self.world_y + offsets_y) / self.TILE).astype(np.int64) + half
+        inside = (cols >= 0) & (cols < self.TILES) & (rows >= 0) & (rows < self.TILES)
+        tiles, counts = np.unique(rows[inside] * self.TILES + cols[inside], return_counts=True)
+        return {divmod(tile, self.TILES): count for tile, count in zip(tiles.tolist(), counts.tolist())}
 
     def report_failure(self, offset_x: float, offset_y: float, count: int = 1) -> None:
         """Registra que o personagem não conseguiu chegar a este ponto, relativo a ele.
@@ -167,7 +211,7 @@ class ExplorationMemory:
         """Quais destes pontos já estiveram no alcance do personagem. Ao contrário do visits_at, não conta os
         que só foram descartados por falta de acesso."""
         found = [
-            (index := self._index(col, row)) is not None and self._visits[index] > 0
+            (index := self._index(col, row)) is not None and bool(self._seen[index])
             for col, row in self._tiles_of(offsets_x, offsets_y)
         ]
         return np.array(found, dtype=bool)
