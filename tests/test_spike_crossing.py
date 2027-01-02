@@ -101,7 +101,93 @@ def test_contorna_as_placas_que_nunca_recolhem(monkeypatch: pytest.MonkeyPatch) 
     assert_safe(result)
 
 
+# Terceira partida: fileira abaixada o tempo todo. Intervalos, em segundos, em que alguma placa dela foi lida; no resto,
+# o dragão, o nome e o corpo encobriam todas.
+THIRD_RUN_READ = [
+    (3.90, 5.72), (6.77, 7.68), (8.46, 8.80), (17.97, 18.05), (19.43, 20.27), (20.74, 20.82), (21.59, 22.34),
+    (23.13, 23.62), (26.52, 26.61), (30.88, 31.62),
+]
+THIRD_RUN_WALK = [(0, -98), (-6, -169), (-28, -233), (-28, -262), (-28, -307), (19, -362), (0, -363), (-35, -367), (-34, -330)]  # de 3.5 a 7.5 s
+
+
+def test_terceira_partida_cruza_a_fileira_que_ja_estava_abaixada(monkeypatch: pytest.MonkeyPatch) -> None:
+    def hidden(seconds: float, distance: float) -> bool:
+        return not any(begin <= seconds + 3.5 <= end for begin, end in THIRD_RUN_READ)
+
+    room = Room(
+        floors=[(-110, -900, 110, 60)], plates=row(-100, 100, -441), up_seconds=0.0, down_seconds=1000.0, hidden=hidden,
+    )
+    result = simulate(room, monkeypatch, 10, lambda world: world.y < -500, walk=THIRD_RUN_WALK)
+    assert result.y < -500
+    assert result.seconds < 4  # na partida, ele ainda esperou mais de 10 s a partir daqui
+
+
 # Regras da travessia, sem simulação
+
+
+class Reader:
+    """Lê todas as placas no estado shown, ou nenhuma se ele for None."""
+
+    shown: str | None = SpikeTracker.UP
+
+    def find_all(self, frame: np.ndarray, name: str, threshold: float) -> list:
+        return []
+
+    def score_near(self, frame: np.ndarray, name: str, center: tuple[float, float], radius: int) -> float:
+        return 0.9 if name == self.shown else 0.2
+
+
+def first_release(readings: list[tuple[float, float, str]], until: float, trap_y: float = -110) -> float | None:
+    """Instante em que a travessia é liberada, com as leituras (de, até, estado) e nada no resto do tempo."""
+    tracker, reader, memory = tracker_with(SpikeTrap(0, trap_y + SpikeTracker.FEET_Y)), Reader(), ExplorationMemory()
+    tracker._matcher = reader
+    for step in range(round(until * 20)):
+        at = step / 20
+        tracker._frames_to_search = 2
+        reader.shown = next((state for begin, end, state in readings if begin <= at <= end), None)
+        tracker.update(np.zeros((720, 1280, 3), dtype=np.uint8), memory, 100 + at)
+        if tracker.blocks(UP, memory, 100 + at) is None:
+            return at
+    return None
+
+
+DOWN_READ, UP_READ = SpikeTracker.DOWN, SpikeTracker.UP
+
+
+def test_falha_curta_de_leitura_nao_zera_a_contagem() -> None:
+    read = [(begin, end, DOWN_READ) for begin, end in THIRD_RUN_READ]
+    released = first_release(read, 33)
+    assert released is not None and released < 8
+
+
+def test_falha_em_que_cabe_um_ciclo_nao_conta_como_abaixada() -> None:
+    # 1.65 s é o menor tempo medido entre duas leituras abaixadas com os espinhos levantados no meio
+    assert first_release([(i * 2.9, i * 2.9 + 1.2, DOWN_READ) for i in range(8)], 22) is None
+
+
+def test_placa_que_nao_alterna_so_precisa_de_uma_leitura_nova() -> None:
+    far = -250  # longe demais para o blocks agir
+    tracker, reader, memory = tracker_with(SpikeTrap(0, far)), Reader(), ExplorationMemory()
+    tracker._matcher, frame = reader, np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    def watch(state: str | None, begin: float, end: float) -> None:
+        reader.shown = state
+        for step in range(round(begin * 20), round(end * 20)):
+            tracker._frames_to_search = 2
+            tracker.update(frame, memory, 100 + step / 20)
+
+    watch(DOWN_READ, 0, 4)
+    memory.move(0, -150)
+    watch(None, 4, 10)
+    assert tracker.blocks(UP, memory, 110.0) is not None  # encoberta há 6 s: não se sabe
+    watch(DOWN_READ, 10, 10.1)
+    assert tracker.blocks(UP, memory, 110.1) is None
+    tracker.finish_crossing()
+    watch(UP_READ, 11, 11.1)  # alterna, afinal
+    watch(None, 11.1, 13)
+    watch(DOWN_READ, 13, 13.1)
+    assert tracker.blocks(UP, memory, 113.1) is not None
+
 
 
 def tracker_with(*traps: SpikeTrap) -> SpikeTracker:

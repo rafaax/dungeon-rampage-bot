@@ -37,6 +37,7 @@ class SpikeTrap:
     down_at: float = -math.inf  # última vez em que foi vista com os espinhos recolhidos
     down_since: float = -math.inf  # início da sequência atual de leituras com eles recolhidos
     up_at: float = -math.inf  # última vez em que foi vista com os espinhos para cima
+    settled: bool = False  # ficou recolhida por mais tempo que um ciclo: não alterna, até ser vista levantada
     saw_it_lower: bool = False  # a sequência atual começou com os espinhos descendo à vista
     down_length: float | None = None  # quanto durou o período abaixado, quando visto do começo ao fim
     up_since: float = -math.inf  # início da sequência atual de leituras com os espinhos para cima
@@ -66,6 +67,9 @@ class SpikeTracker:
     DOWN_THRESHOLD, DOWN_MARGIN = 0.60, 0.20
     # Por quanto tempo vale a última leitura quando algo encobre a placa por alguns frames
     DOWN_VALID_SECONDS = 0.3
+    # Falha de leitura que não interrompe um período abaixado. O menor tempo medido entre duas leituras abaixadas com
+    # os espinhos levantados no meio é 1.65 s: em uma falha até aqui, não cabe uma subida que ninguém viu.
+    MAX_BLIND_SECONDS = 1.2
     # Enquanto os espinhos descem, por uns 0.2 s a placa não se parece com nenhum dos dois estados
     LOWERING_SECONDS = 0.8
     # Só começa a atravessar se viu a placa recolher e o que resta do período abaixado dá para chegar ao outro
@@ -158,6 +162,7 @@ class SpikeTracker:
                         trap.up_since = now
                     trap.up_at = now
                     trap.down_at = -math.inf
+                    trap.settled = False
                 since = min(trap.up_since for trap in group)
                 fixed = now - since >= self.FIXED_SECONDS and not any(trap.ever_down for trap in group)
                 if fixed and not all(trap.fixed for trap in group):
@@ -166,11 +171,15 @@ class SpikeTracker:
                     trap.fixed = trap.fixed or fixed
             elif read & down_now:
                 for trap in group:
-                    if now - trap.down_at > self.DOWN_VALID_SECONDS:
+                    if now - trap.down_at > self.MAX_BLIND_SECONDS:
                         trap.down_since = now
                         trap.saw_it_lower = now - trap.up_at <= self.LOWERING_SECONDS
                     trap.down_at = now
                     trap.fixed = False
+                longest = now - min(trap.down_since for trap in group)
+                if longest >= self.SETTLED_SECONDS or any(trap.settled for trap in group):
+                    for trap in group:
+                        trap.settled = True
 
     def groups(self) -> list[list[SpikeTrap]]:
         """Placas separadas em grupos de encostadas."""
@@ -351,7 +360,7 @@ class SpikeTracker:
         threats: Sequence[Point] = (),
     ) -> bool:
         """Libera a travessia que começa nesta placa, se ela recolheu e dá tempo de chegar ao outro lado."""
-        if now - first.down_at > self.DOWN_VALID_SECONDS:
+        if not self._reads_down(first, now):
             return False
         line = [(heading[0] * d, heading[1] * d) for d in range(0, self.MAX_CROSSING + 1, 6)]
         length, traps, walked = self._stretch(line, feet)
@@ -361,14 +370,14 @@ class SpikeTracker:
                 length, traps, walked = by_route
         if first not in traps:
             traps.append(first)
-        if any(now - trap.down_at > self.DOWN_VALID_SECONDS for trap in traps):
+        if not all(self._reads_down(trap, now) for trap in traps):
             return False
         if any(math.dist(threat, point) <= self.THREAT_RADIUS for threat in threats for point in walked[::4]):
             return False
         down_for = max(now - trap.down_since for trap in traps)
         known = [trap.down_length for trap in traps if trap.down_length is not None]
         needed = length / self.SPEED
-        if down_for < max([self.SETTLED_SECONDS, *known]):
+        if not all(trap.settled for trap in traps) and down_for < max([self.SETTLED_SECONDS, *known]):
             if not all(trap.saw_it_lower for trap in traps):
                 return False
             total = max(self.SHORTEST_DOWN, min(known, default=0.0))
@@ -378,6 +387,10 @@ class SpikeTracker:
         self._crossing_until = now + needed + self.CROSSING_SLACK
         self._released, self._released_at = traps, now
         return True
+
+    def _reads_down(self, trap: SpikeTrap, now: float) -> bool:
+        """Está recolhida agora? A que não alterna tolera uma falha maior de leitura."""
+        return now - trap.down_at <= (self.MAX_BLIND_SECONDS if trap.settled else self.DOWN_VALID_SECONDS)
 
     def _stretch(self, line: Sequence[Point], feet: Point) -> tuple[float, list[SpikeTrap], list[Point]]:
         """Do personagem até sair das primeiras placas desta linha: distância, placas pisadas e pontos do percurso.
