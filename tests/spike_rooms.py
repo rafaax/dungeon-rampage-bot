@@ -4,6 +4,7 @@ O chão, as placas e o estado delas entram no lugar do modelo de segmentação e
 espera e a travessia são as do bot. Não prova o comportamento no jogo: o cenário real varia mais do que isto.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import math
 from typing import Any
@@ -41,6 +42,7 @@ class Room:
     up_seconds: float
     down_seconds: float
     start: tuple[int, int] = (0, 0)
+    hidden: Callable[[float, float], bool] = lambda seconds, feet_distance: False  # algo encobre todas as placas?
     phase: float = 0.0  # em que ponto do ciclo, que começa com os espinhos para cima, a simulação começa
 
 
@@ -172,6 +174,9 @@ class SpikeWorld:
 
     def _visible(self) -> list[tuple[float, float]]:
         """Placas na tela que o corpo e o nome do personagem não encobrem."""
+        near = min((math.dist((self.x, self.y + FEET), plate) for plate in self.room.plates), default=math.inf)
+        if self.room.hidden(self.now - 100.0, near):
+            return []
         placed = [(VIEW_W / 2 + x - self.x, VIEW_H / 2 + y - self.y) for x, y in self.room.plates]
         return [(x, y) for x, y in placed if not (abs(x - 640) < 75 and -65 < y - 360 < 55)]
 
