@@ -58,6 +58,8 @@ REST_CALM_SECONDS = 1.5  # sem inimigos à vista antes de parar
 REST_MAX_SECONDS = 60.0  # o jogo expulsa quem fica parado por alguns minutos
 REST_COOLDOWN_SECONDS = 20.0  # depois de ser atingido ou de descansar o máximo
 REST_DAMAGE = 0.03  # perda de vida que mostra que o lugar não é seguro
+# Por quanto tempo uma perda de vida indica que os inimigos por perto o alcançam
+HURT_SECONDS = 1.5
 # Pausa depois de dar com o portão de saída fechado: é preciso derrotar o chefe antes
 EXIT_RETRY_SECONDS = 15.0
 # Duração da manobra de destravamento
@@ -85,6 +87,13 @@ SWITCH_SEARCH_FRAMES = 4
 SWITCH_RETRY_SECONDS = 3.0
 # Raio, em células da grade, dos contornos desenhados pelo próprio botão de chão
 SWITCH_CLEAR_RADIUS = 2
+
+# Com o portão já visto, só persegue o inimigo que está tão perto, o que não afasta da frente do portão ou, depois de um
+# golpe recebido, o que pode ter batido de longe. Distâncias em pixels de uma tela 1280x720.
+THREAT_RADIUS = 200
+HURT_THREAT_RADIUS = 350
+CHASE_DETOUR = 40  # quanto a perseguição pode afastar do portão sem contar como afastar
+GATE_ROOM_RADIUS = 600  # a esta distância da frente, o inimigo está na sala do portão e pode ser o chefe
 
 # Obstáculos quebráveis que fecham o caminho. Um caixote cai com 1 ou 2 golpes, segundo quem joga.
 BARRIER_SEARCH_FRAMES = 5  # cada busca custa cerca de 7 ms, e só ocorre sem área nova alcançável
@@ -245,6 +254,8 @@ class MicroFSM:
         self._peek: tuple[tuple[float, float], float] = ((0.0, 0.0), 0.0)  # recuo para ler as placas, e até quando
         self._peeks: int = 0
         self._plate_heading: tuple[float, float] | None = None  # rumo com que entrou nas placas em que está
+        self._last_hp: float = 0.0
+        self._hurt_at: float = -math.inf  # última perda de vida
         self._threats: list[tuple[float, float]] = []  # inimigos do frame, relativos ao personagem
         self._enemy_seen_frames: int = 0
         self._wall_slide_sign: float = 1.0
@@ -323,6 +334,9 @@ class MicroFSM:
         self._threats = [(e.center[0] * scale - VIEW_W / 2, e.center[1] * scale - VIEW_H / 2) for e in enemies]
         self._grid = grid
         self._path = None
+        if hud.hp_ratio < self._last_hp - REST_DAMAGE:
+            self._hurt_at = now
+        self._last_hp = hud.hp_ratio
         self._act(frame, hud, shift, enemies, loots, rays, grid, now)
         self._route = None
         if self._path is not None:
@@ -400,6 +414,8 @@ class MicroFSM:
             self._walk(direction, now)
             return
 
+        worth = self._worth_fighting(enemies, w, now)
+
         # 2. Prioridade máxima: sobrevivência
         if hud.hp_ratio <= self.retreat_hp_threshold and enemies:
             self.state = MicroState.RETREAT_AND_HEAL
@@ -417,6 +433,7 @@ class MicroFSM:
             self._check_stuck(shift, moving, (sx, sy))
             return
 
+        enemies = worth
         # Inimigos que só se alcançam através de caixotes: abre passagem em vez de empurrá-los
         if enemies and self._barrier_before(enemies, frame, grid, now):
             assert self._breach is not None
@@ -968,6 +985,21 @@ class MicroFSM:
             logger.info("Portão de saída visto. A frente dele está a %.0f px em linha reta.", distance)
         memory.attractor = front if now >= self._forget_exit_until else None
         memory.attractor_wall = self.exit_gate.wall()
+
+    def _worth_fighting(self, enemies: list[Detection], width: int, now: float) -> list[Detection]:
+        """Com o portão já visto, descarta os inimigos que não ameaçam e que levariam para longe da frente dele."""
+        memory = self.odometry.memory
+        if memory.attractor is None:
+            return enemies
+        threat = HURT_THREAT_RADIUS if now - self._hurt_at <= HURT_SECONDS else THREAT_RADIUS
+        limit = max(memory.remaining(memory.world_x, memory.world_y) + CHASE_DETOUR, GATE_ROOM_RADIUS)
+        kept = []
+        for enemy in enemies:
+            x, y, distance = self._locate(enemy, (width, width * VIEW_H // VIEW_W))
+            remaining = memory.remaining(x, y)
+            if distance <= threat or remaining <= limit:
+                kept.append(enemy)
+        return kept
 
     def _go_to_exit(
         self,

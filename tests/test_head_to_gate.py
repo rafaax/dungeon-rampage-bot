@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from src.fsm.states import MicroState
 from src.vision.detector import Detection
 from src.vision.exit_gate import ExitGate
 from src.vision.navigator import VisualNavigator
@@ -14,6 +15,8 @@ from tests.gate_rooms import (
     FAR_WAY, FRONT, GATE_WALK, NEAR_WAY, NO_WAY, NOSE, simulate_gate, through_gate,
 )
 from tests.scenes import make_frame
+
+BEHIND_GATE = (2300, -1480)
 
 
 def farthest_north(result: Any) -> float:
@@ -72,8 +75,45 @@ def test_laco_no_rastro_nao_o_faz_ir_e_voltar() -> None:
     assert path is not None and path.direction[1] < 0
 
 
+# Inimigos
+
+
+def chased(result: Any) -> bool:
+    return MicroState.CHASE in result.states
+
+
+def test_nao_persegue_inimigo_que_leva_para_longe(monkeypatch: pytest.MonkeyPatch) -> None:
+    far = [(2130, -2100), (2400, -1900)]
+    result = simulate_gate(NEAR_WAY, monkeypatch, 30, walk=[BEHIND_GATE], enemies=far, until=through_gate)
+    assert not chased(result)
+    assert through_gate(result)
+
+
 def enemy_at(dx: int, dy: int) -> Detection:
     return Detection("enemy", 0.9, 640 + dx - 25, 360 + dy - 30, 640 + dx + 25, 360 + dy + 30)
+
+
+@pytest.mark.parametrize(
+    ("offset", "hurt", "fights"),
+    [
+        ((0, -400), False, False),  # longe e para o lado oposto
+        ((0, -180), False, True),  # perto: ameaça
+        ((0, -320), False, False),
+        ((0, -320), True, True),  # acabou de ser atingido, talvez de longe
+        ((350, 50), False, True),  # na direção do portão
+    ],
+)
+def test_que_inimigos_valem_a_luta(
+    monkeypatch: pytest.MonkeyPatch, offset: tuple[int, int], hurt: bool, fights: bool
+) -> None:
+    fsm = simulate_gate(NEAR_WAY, monkeypatch, 0.1, walk=[(1700, -1100)] * 2).fsm
+    memory = fsm.odometry.memory
+    memory.attractor, memory.attractor_wall = FRONT, None
+    fsm._hurt_at = 200.0 if hurt else -math.inf
+    enemies = [enemy_at(*offset)]
+    assert fsm._worth_fighting(enemies, 1280, 200.5) == (enemies if fights else [])
+    memory.attractor = None  # sem ter visto o portão, nada muda
+    assert fsm._worth_fighting(enemies, 1280, 200.5) == enemies
 
 
 def test_chefe_na_frente_da_caveira_nao_apaga_o_portao() -> None:
