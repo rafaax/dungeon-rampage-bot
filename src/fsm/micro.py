@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from functools import partial
 import logging
 import math
 import time
@@ -542,7 +543,7 @@ class MicroFSM:
         self._breach_searches += 1
         if self._breach_searches % BARRIER_SEARCH_FRAMES:
             return False
-        self.barriers.search(frame, memory)
+        self._search_pieces(frame, grid)
         boxes = [piece.box(memory) for piece in self.barriers.pieces]
         goal = self.navigator.find_breach(grid, boxes, self._floor_seen, memory)
         self._breach_votes = self._breach_votes + 1 if goal is not None else 0
@@ -552,6 +553,11 @@ class MicroFSM:
         self._breach = Breach((memory.world_x + goal[0], memory.world_y + goal[1]), progress_at=now, last_at=now)
         logger.info("Caminho fechado por obstáculos quebráveis. Indo abrir passagem.")
         return True
+
+    def _search_pieces(self, frame: np.ndarray, grid: NavGrid) -> None:
+        # Só o modelo de chão distingue uma peça encoberta de uma que quebrou
+        still_there = partial(self.navigator.looks_solid, grid, feet=True) if self._floor_seen else None
+        self.barriers.search(frame, self.odometry.memory, still_there)
 
     def _cross_barrier(
         self, breach: Breach, frame: np.ndarray, shift: CameraShift | None, grid: NavGrid, now: float
@@ -563,7 +569,7 @@ class MicroFSM:
         breach.last_at = now
         breach.frames += 1
         if breach.frames % (2 * BARRIER_SEARCH_FRAMES) == 0:
-            self.barriers.search(frame, self.odometry.memory)  # de perto aparecem peças que estavam fora da tela
+            self._search_pieces(frame, grid)  # de perto aparecem peças que estavam fora da tela
             if breach.heading is None and not self._still_closes(breach, grid):
                 self._give_up_barrier(now, "De perto, os obstáculos não fecham nada.", BARRIER_DOUBT_SECONDS)
                 return False

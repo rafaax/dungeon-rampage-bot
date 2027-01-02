@@ -287,3 +287,16 @@ def test_acha_a_passagem_em_uma_barreira_em_pe(screens: ScreenDetector, shift: i
     _, grid = navigator.grid_for(frame, [], [], [], world.predict(frame))
     goal = navigator.find_breach(grid, [p.box(memory) for p in tracker.pieces], True, memory)
     assert goal is not None and goal[0] < -200
+
+
+def test_peca_encoberta_por_inimigo_continua_guardada(screens: ScreenDetector) -> None:
+    world = World((-300, -300, 300, 300))
+    world.add_crate(0, -200)
+    memory, tracker = ExplorationMemory(), BarrierTracker(screens)
+    frame = world.view()
+    tracker.search(frame, memory)
+    frame[130:190, 610:670] = 90
+    tracker.search(frame, memory, still_there=lambda box: True)
+    assert len(tracker.pieces) == 1
+    tracker.search(frame, memory, still_there=lambda box: False)
+    assert tracker.pieces == []

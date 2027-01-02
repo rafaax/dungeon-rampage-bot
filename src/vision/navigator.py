@@ -591,14 +591,21 @@ class VisualNavigator:
         found[:, 1:-1] |= rest[:, 1:-1] & pieces[:, :-2] & ~walls[:, 2:]
         return found
 
-    def _piece_cells(self, grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], feet: bool) -> np.ndarray:
+    def looks_solid(self, grid: NavGrid, box: tuple[int, int, int, int], feet: bool) -> bool:
+        """A maior parte da área desta peça ainda é parede na grade?"""
+        cells = self._piece_cells(grid, [box], feet, margin=0)
+        return not cells.any() or bool(grid.walls[cells].mean() >= 0.5)
+
+    def _piece_cells(
+        self, grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], feet: bool, margin: int = PIECE_MARGIN
+    ) -> np.ndarray:
         """Células das peças. Na vertical sobra folga, para não restar uma linha de contorno; dos lados não, para
         não abrir a parede em que a última peça encosta."""
         cells = np.zeros(grid.blocked.shape, dtype=bool)
         for box in boxes:
             x1, y1, x2, y2 = self.piece_area(box, feet)
-            top = max(0, int((y1 - self.PIECE_MARGIN) * grid.rows / VIEW_H))
-            bottom = max(0, math.ceil((y2 + self.PIECE_MARGIN) * grid.rows / VIEW_H))
+            top = max(0, int((y1 - margin) * grid.rows / VIEW_H))
+            bottom = max(0, math.ceil((y2 + margin) * grid.rows / VIEW_H))
             left, right = (max(0, round(x * grid.cols / VIEW_W)) for x in (x1, x2))
             cells[top:bottom, left:right] = True
         return cells
