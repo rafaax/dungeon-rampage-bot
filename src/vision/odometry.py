@@ -242,7 +242,7 @@ class ExplorationMemory:
 
     def note_frontiers(self, offsets_x: np.ndarray, offsets_y: np.ndarray, behind_hazard: bool = False) -> None:
         """Guarda no rastro os blocos inexplorados vistos nestes pontos, relativos ao personagem."""
-        self.trail.note_frontiers(set(self._tiles_of(offsets_x, offsets_y)), behind_hazard)
+        self.trail.note_frontiers(set(self._tiles_of(offsets_x, offsets_y)), behind_hazard, self.TILE)
 
     def confirmed_at(self, offsets_x: np.ndarray, offsets_y: np.ndarray, steady: bool) -> np.ndarray:
         """Quais destes pontos ficam em área nova vista por frames suficientes, ou seguidos se steady."""
@@ -262,12 +262,26 @@ class ExplorationMemory:
             centers = (np.array(tiles) + 0.5) * self.TILE - (self.world_x, self.world_y)
             for tile, visits in zip(tiles, self.visits_at(centers[:, 0], centers[:, 1]).tolist()):
                 if visits:
-                    del frontiers[tile]
+                    self.trail.drop(tile)
         found = self.trail.route_back(self.attractor, self.TILE)
+        if found is None and self._revive_crossings():
+            found = self.trail.route_back(self.attractor, self.TILE)
         if found is None:
             return None
         route, behind_hazard = found
         return [(x - self.world_x, y - self.world_y) for x, y in route], behind_hazard
+
+    def _revive_crossings(self) -> bool:
+        """Sem mais nada a explorar, volta a valer a área atrás de espinhos de que se tinha desistido."""
+        revived = False
+        for col, row in self.trail.take_shelved():
+            tile = self._index(col, row)
+            if tile is not None and not self._visits[tile]:
+                self._failures[tile] = 0
+                revived = True
+            else:
+                del self.trail.frontiers[col, row]
+        return revived
 
     def _tiles_around(self, x: float, y: float, radius: int) -> set[tuple[int, int]]:
         """Blocos (linha, coluna) cujo centro está a até radius do ponto."""

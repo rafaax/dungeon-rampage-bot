@@ -130,6 +130,7 @@ class VisualNavigator:
     SPIKE_TIPS = 24
     # Frames sem caminho até o outro lado dos espinhos antes de desistir de atravessar
     MAX_CROSSING_LOST = 10
+    NODE_REACHED = 30  # distância em que ele já está no ponto de onde viu a passagem
     CROSSING_STEP = 80  # quanto empurra o destino que caiu em cima deles, em pixels de uma tela 1280x720
     # Falha do modelo de chão, menor que qualquer obstáculo de verdade (em pixels da imagem de trabalho)
     MIN_WALL_AREA = 25
@@ -670,15 +671,18 @@ class VisualNavigator:
 
         hazard = np.zeros_like(grid.blocked) if grid.hazard is None else grid.hazard.copy()
         hazard[grid.start[1], grid.start[0]] = False
-        path = self._keep_crossing(grid, memory)
+        # Sem margem, uma falha da máscara abre buracos nos muros: só vale o que persiste por alguns frames
+        crossing = self._open_beyond_hazard(grid, hazard, grid.blocked)
+        # A passagem até as placas também pode ser uma porta estreita, que a margem fecha
+        narrow_crossing = self._open_beyond_hazard(grid, hazard, narrow)
+        path = self._keep_crossing(grid, memory, partial(self._choose_beyond, grid, narrow_crossing, memory, choose))
         if path is not None:
             return path
-        # Sem margem, uma falha da máscara abre buracos nos muros: só vale o que persiste por alguns frames
-        crossing = self._open_beyond_hazard(grid, hazard)
         for blocked in (wide | hazard, wide_loose | hazard, narrow | hazard):
             self._note_new_cells(grid, blocked, min_distance, memory)
         if hazard.any():
-            self._note_new_cells(grid, crossing, min_distance, memory, behind_hazard=True)
+            for blocked in (crossing, narrow_crossing):
+                self._note_new_cells(grid, blocked, min_distance, memory, behind_hazard=True)
         memory.rule_out_closed()
 
         returning = memory.trail.target is not None  # não muda de plano por algo visto em um só frame
@@ -694,7 +698,7 @@ class VisualNavigator:
                 return path
         return (
             self._hold_goal(grid, memory)
-            or self._plan_back(grid, crossing, memory, choose)
+            or self._plan_back(grid, (crossing, narrow_crossing), memory, choose)
             or choose(wide | hazard, memory)
             or choose(wide_loose | hazard, memory)
             or choose(narrow | hazard, memory)
@@ -711,9 +715,13 @@ class VisualNavigator:
         only_new: bool = False,
         confirmed: bool = False,
         steady: bool = False,
+        avoid: np.ndarray | None = None,
     ) -> NavPath | None:
         """Melhor destino entre as células alcançáveis, ou None. O inexplorado fica guardado em memory."""
         ys, xs, dist = self._far_cells(grid, blocked, min_distance)
+        if avoid is not None:
+            allowed = ~avoid[ys, xs]
+            ys, xs, dist = ys[allowed], xs[allowed], dist[allowed]
         visits = np.zeros(xs.shape, dtype=np.int32)
         if memory is not None:
             visits = memory.visits_at(*self._points_of_interest(grid, xs, ys, memory))
@@ -764,7 +772,7 @@ class VisualNavigator:
     def _plan_back(
         self,
         grid: NavGrid,
-        crossing: np.ndarray,
+        crossings: tuple[np.ndarray, np.ndarray],
         memory: ExplorationMemory,
         choose: Callable[..., NavPath | None],
     ) -> NavPath | None:
@@ -775,11 +783,23 @@ class VisualNavigator:
         route, behind_hazard = found
         trail = memory.trail
         if math.hypot(*route[-1]) <= trail.ARRIVAL_RADIUS:
-            path = choose(crossing, memory, only_new=True) if behind_hazard else None
+            path = None
+            if behind_hazard:
+                wide, narrow = crossings
+                path = self._choose_beyond(grid, wide, memory, choose) or self._choose_beyond(
+                    grid, narrow, memory, choose, confirmed=True
+                )
+                x, y = route[-1]
+                if path is None and math.hypot(x, y) > self.NODE_REACHED:
+                    # Vistos da borda da tela, os espinhos só aparecem de novo no mesmo ponto
+                    path = self.plan_to(grid, (0.5 + x / VIEW_W, 0.5 + y / VIEW_H))
+                    if path is not None and len(path.cells) > 1:
+                        return path
+                    path = None
             if path is not None:
                 trail.crossing = memory.goal
                 trail.crossing_from = memory.world_x, memory.world_y
-                trail.crossing_lost = 0
+                trail.crossing_lost, trail.crossing_stepped = 0, False
                 return path
             trail.arrived_frames += 1
             if trail.arrived_frames > trail.MAX_ARRIVED_FRAMES:
@@ -797,6 +817,18 @@ class VisualNavigator:
                     return path
         return None
 
+    @staticmethod
+    def _choose_beyond(
+        grid: NavGrid,
+        blocked: np.ndarray,
+        memory: ExplorationMemory,
+        choose: Callable[..., NavPath | None],
+        confirmed: bool = False,
+    ) -> NavPath | None:
+        """Área nova depois dos espinhos. Em cima deles só serve se a faixa de placas continua além da tela."""
+        path = choose(blocked, memory, only_new=True, confirmed=confirmed, avoid=grid.hazard)
+        return path or choose(blocked, memory, only_new=True, confirmed=confirmed)
+
     def _hold_goal(self, grid: NavGrid, memory: ExplorationMemory) -> NavPath | None:
         """Segue por alguns frames para a área nova que acabou de sumir, para não hesitar por uma falha."""
         if memory.goal is None or memory.trail.target is not None:
@@ -808,7 +840,12 @@ class VisualNavigator:
         path = self.plan_to(grid, (0.5 + x / VIEW_W, 0.5 + y / VIEW_H))
         return path if path is not None and len(path.cells) > 1 else None
 
-    def _keep_crossing(self, grid: NavGrid, memory: ExplorationMemory) -> NavPath | None:
+    def _keep_crossing(
+        self,
+        grid: NavGrid,
+        memory: ExplorationMemory,
+        extend: Callable[[], NavPath | None] = lambda: None,
+    ) -> NavPath | None:
         """Mantém a travessia já iniciada até não haver mais espinhos no caminho.
 
         Ao avançar, a área do outro lado passa a contar como visitada, e sem isto ele daria meia-volta
@@ -820,12 +857,20 @@ class VisualNavigator:
         if grid.hazard is not None and math.dist(crossing, (memory.world_x, memory.world_y)) < self.CROSSING_STEP:
             # Escolhido de longe, o destino pode cair na própria fileira. Parar ali é o pior lugar: segue adiante.
             if grid.hazard[self._window(*grid.start, 2)].any():
+                path = extend()
+                if path is not None and not grid.hazard[path.goal[1], path.goal[0]]:
+                    assert memory.goal is not None
+                    memory.trail.crossing = memory.goal
+                    return path
                 start = memory.trail.crossing_from
                 length = math.dist(crossing, start) or 1.0
                 crossing = memory.trail.crossing = (
                     crossing[0] + (crossing[0] - start[0]) / length * self.CROSSING_STEP,
                     crossing[1] + (crossing[1] - start[1]) / length * self.CROSSING_STEP,
                 )
+        around = None if grid.hazard is None else grid.hazard[self._window(*grid.start, 1)]
+        if around is not None and around.sum() > around.size / 2:
+            memory.trail.crossing_stepped = True
         target = 0.5 + (crossing[0] - memory.world_x) / VIEW_W, 0.5 + (crossing[1] - memory.world_y) / VIEW_H
         path = self.plan_to(grid, target)
         if path is None:
@@ -837,16 +882,21 @@ class VisualNavigator:
         memory.trail.crossing_lost = 0
         if grid.hazard is None or not any(grid.hazard[y, x] for x, y in path.cells):
             memory.trail.crossing = None
+            if memory.trail.crossing_stepped:
+                # Chegou ao outro lado: o que está livre a partir daqui já não fica atrás de espinhos, e o ponto de
+                # retorno, que ficou para trás, o faria cruzar de volta
+                self.note_access(grid, memory, landed=True)
+                memory.trail.target = None
             return None
         memory.goal = crossing
         return path
 
-    def _open_beyond_hazard(self, grid: NavGrid, hazard: np.ndarray) -> np.ndarray:
+    def _open_beyond_hazard(self, grid: NavGrid, hazard: np.ndarray, blocked: np.ndarray) -> np.ndarray:
         """Células bloqueadas ao cruzar os espinhos. Inclui os cantos fechados, que só guardam loot."""
-        _, labels = cv2.connectedComponents((~(grid.blocked | hazard)).astype(np.uint8), connectivity=4)
+        _, labels = cv2.connectedComponents((~(blocked | hazard)).astype(np.uint8), connectivity=4)
         rows, cols = np.indices(labels.shape)
         useful = np.append(labels[self._on_border(grid, cols, rows)], labels[grid.start[1], grid.start[0]])
-        return (grid.blocked & ~hazard) | ((labels > 0) & ~np.isin(labels, useful))
+        return (blocked & ~hazard) | ((labels > 0) & ~np.isin(labels, useful))
 
     def note_access(self, grid: NavGrid, memory: ExplorationMemory, landed: bool = False) -> None:
         """Diz à memória o que está à vista mas só se alcança cruzando espinhos, para não contar como visitado.
