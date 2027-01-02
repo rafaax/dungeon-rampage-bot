@@ -1,7 +1,9 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 import logging
 import math
 import time
+from time import perf_counter
 from typing import Any
 import cv2
 import numpy as np
@@ -9,11 +11,14 @@ import numpy as np
 from src.fsm.states import MicroState
 from src.input.controller import InputController
 from src.tools.frame_collector import FrameCollector
+from src.tools.run_recorder import RunRecorder
 from src.tools.stuck_recorder import StuckRecorder, StuckSnapshot
+from src.vision.barriers import BarrierTracker, Piece
 from src.vision.decoys import DecoyFilter
 from src.vision.detector import Detection, ObjectDetector
 from src.vision.exit_gate import ExitGate
 from src.vision.fire import FireTracker
+from src.vision.floor import FloorReader, Segmenter
 from src.vision.hud import HudState
 from src.vision.navigator import NavGrid, NavPath, RayResult, VisualNavigator
 from src.vision.odometry import VIEW_H, VIEW_W, CameraShift, VisualOdometry
@@ -21,6 +26,7 @@ from src.vision.passages import PassageTracker
 from src.vision.screens import ScreenDetector
 from src.vision.spikes import SpikeTracker
 from src.vision.stuck import StuckDetector
+from src.vision.switches import SwitchTracker
 
 logger = logging.getLogger(__name__)
 
@@ -56,18 +62,44 @@ REST_DAMAGE = 0.03  # perda de vida que mostra que o lugar não é seguro
 EXIT_RETRY_SECONDS = 15.0
 # Duração da manobra de destravamento
 UNSTUCK_SECONDS = 1.65
+# Antes dela, tempo golpeando o obstáculo, que pode ser quebrável. Dá para dois golpes.
+UNSTUCK_HIT_SECONDS = 0.45
+# Intervalo sem passar por um estado que conta como interrupção dele. Maior que um destravamento inteiro.
+INTERRUPTED_SECONDS = 2.5
 # Tempo perseguindo área nova sem descobrir nenhum bloco antes de desistir do destino. Cruzar meia
 # tela até a fronteira leva cerca de 4.3s, a 150 px/s.
 EXPLORE_STALL_SECONDS = 8.0
 # Espera máxima pelos espinhos de uma placa antes de desistir do que está do outro lado
 SPIKE_WAIT_SECONDS = 12.0
+# Por quanto tempo um inimigo perto das placas adia a travessia. Um que não sai do lugar não pode fechar o caminho.
+THREAT_WAIT_SECONDS = 6.0
 # Tempo voltando pelo rastro sem chegar mais perto antes de desistir daquele ponto
 BACKTRACK_STALL_SECONDS = 8.0
 BACKTRACK_MIN_PROGRESS = 30.0
 # A busca custa cerca de 6 ms, e em 4 frames o personagem anda no máximo 30 px
 SWITCH_SEARCH_FRAMES = 4
+# Pausa depois de ficar sem caminho até o botão. O tempo total gasto com ele continua contando.
+SWITCH_RETRY_SECONDS = 3.0
 # Raio, em células da grade, dos contornos desenhados pelo próprio botão de chão
 SWITCH_CLEAR_RADIUS = 2
+
+# Obstáculos quebráveis que fecham o caminho. Um caixote cai com 1 ou 2 golpes, segundo quem joga.
+BARRIER_SEARCH_FRAMES = 5  # cada busca custa cerca de 7 ms, e só ocorre sem área nova alcançável
+BARRIER_NOTE_FRAMES = 15  # com área nova alcançável, procura só para guardar a barreira e voltar depois
+BARRIER_CONFIRMATIONS = 2  # buscas seguidas que precisam achar a barreira antes de ir até ela
+BARRIER_REACH = 45  # distância do tronco à peça para começar a golpear
+BARRIER_MAX_HITS = 12  # seguidos sem avançar
+BARRIER_STALL_SECONDS = 5.0  # sem avançar
+BARRIER_MIN_PROGRESS = 8.0  # avanço, em pixels de uma tela 1280x720, que prova que algo quebrou
+BARRIER_RETRY_SECONDS = 30.0  # depois de desistir
+BARRIER_DOUBT_SECONDS = 3.0  # idem, se ele nem chegou a golpear porque de perto nada parecia fechado
+BARRIER_ONWARD_SECONDS = 0.6  # depois de passar, segue em frente até procurar a fileira seguinte
+BARRIER_LOST_FRAMES = 10  # sem caminho pela barreira antes de largá-la
+# Barreira vista e não aberta: tentativas até esquecê-la, espera ao voltar a ela e distância até ser outra
+BARRIER_MAX_TRIES = 2
+BARRIER_WAIT_SECONDS = 1.5
+SAME_BARRIER_RADIUS = 200
+BODY_HALF = 20  # meia largura do personagem
 
 # Loot que não some ao ser tocado (poção com a barra cheia). Distâncias na unidade do espaço global.
 LOOT_CONTACT_RADIUS = 60.0
@@ -94,6 +126,36 @@ class LootTrack:
     contact_at: float | None = None
 
 
+@dataclass
+class Breach:
+    """Travessia em curso por uma barreira quebrável, até um ponto do mapa depois dela."""
+
+    goal: tuple[float, float]
+    progress_at: float
+    last_at: float
+    best: float = math.inf  # o mais perto que chegou: em células até o destino ou, já golpeando, em pixels até passar
+    hits: int = 0  # desde que avançou pela última vez
+    frames: int = 0
+    lost_frames: int = 0
+    known: bool = False  # o destino pode estar em área já vista: um inimigo ou o de uma barreira pendente
+    doubts: int = 0  # conferências seguidas em que as peças pareceram não fechar nada
+    # Definidos ao encostar: uma das 4 direções e as peças que estão na frente dele
+    heading: tuple[float, float] | None = None
+    lane: list[Piece] = field(default_factory=list)
+
+
+@dataclass
+class PendingBarrier:
+    """Barreira vista e ainda não aberta: o destino depois dela e o ponto do rastro de onde foi vista."""
+
+    goal: tuple[float, float]
+    node: int
+    tries: int = 0
+    nearest: float = math.inf  # o mais perto que chegou do ponto, na volta em curso
+    progress_at: float = 0.0
+    arrived_at: float | None = None
+
+
 class MicroFSM:
     """Controla movimentação, perseguição, combate (J/K/L), cura (1/2), loot e desvio de paredes."""
 
@@ -103,6 +165,8 @@ class MicroFSM:
         detector: ObjectDetector,
         controller: InputController,
         screen_detector: ScreenDetector | None = None,
+        floor_segmenter: Segmenter | None = None,
+        recorder: RunRecorder | None = None,
     ) -> None:
         combat_cfg = config["combat"]
         self.retreat_hp_threshold: float = combat_cfg["retreat_hp_threshold"]
@@ -118,11 +182,14 @@ class MicroFSM:
         self.controller = controller
         self.screen_detector = screen_detector
         self.navigator = VisualNavigator()
+        self.floor = FloorReader(floor_segmenter)
         self.odometry = VisualOdometry()
         self.passages = PassageTracker(screen_detector)
         self.spikes = SpikeTracker(screen_detector)
         self.exit_gate = ExitGate(screen_detector)
         self.fire = FireTracker(screen_detector)
+        self.barriers = BarrierTracker(screen_detector)
+        self.switches = SwitchTracker(screen_detector)
         self.decoys = DecoyFilter()
         self.stuck_detector = StuckDetector(
             timeout_seconds=combat_cfg["stuck_timeout_seconds"],
@@ -130,6 +197,7 @@ class MicroFSM:
         )
         self.stuck_recorder = StuckRecorder(**(config.get("stuck_recorder") or {}))
         self.frame_collector = FrameCollector(**(config.get("frame_collector") or {}))
+        self.recorder = recorder or RunRecorder(enabled=False)
 
         self.reset_run()
 
@@ -139,8 +207,12 @@ class MicroFSM:
         self.passages.reset()
         self.spikes.reset()
         self.exit_gate.reset()
+        self.floor.reset()
         self.fire.reset()
         self.decoys.reset()
+        self.barriers.reset()
+        self.switches.reset()
+        self.spikes.seal(self.switches.in_cage)
         self.stuck_detector.reset()
         self.stuck_recorder.reset()
         self.frame_collector.reset()
@@ -153,7 +225,6 @@ class MicroFSM:
         self._loot_step_at: float = 0.0
         self._ignore_far_enemies_until: float = 0.0
         self._ignore_switch_until: float = 0.0
-        self._switch: tuple[int, int, float] | None = None
         self._switch_searches: int = 0
         self._ignore_exit_until: float = 0.0
         self._forget_exit_until: float = 0.0
@@ -168,6 +239,8 @@ class MicroFSM:
         self._combat_stuck_since: float | None = None
         self._spike_wait_since: float | None = None
         self._spike_wait_last_at: float = 0.0
+        self._plate_heading: tuple[float, float] | None = None  # rumo com que entrou nas placas em que está
+        self._threats: list[tuple[float, float]] = []  # inimigos do frame, relativos ao personagem
         self._enemy_seen_frames: int = 0
         self._wall_slide_sign: float = 1.0
         self._explore_idx: int = 0
@@ -176,14 +249,30 @@ class MicroFSM:
         self._explored_at: float = 0.0
         self._backtrack: tuple[tuple[int, bool] | None, float, float] = (None, 0.0, 0.0)  # alvo, distância, instante
         self._current_heading: tuple[float, float] = (0.0, -1.0)
+        self._breach: Breach | None = None
+        self._barriers_opened: int = 0
+        self._barriers_failed: int = 0
+        self._pending_barriers: list[PendingBarrier] = []
+        self._returning_at: float = 0.0  # última vez em que voltava a uma barreira pendente
+        self._breach_searches: int = 0
+        self._breach_votes: int = 0
+        self._enemy_searches: int = 0
+        self._enemies_behind: bool = False  # na última busca, só se chegava aos inimigos quebrando a barreira
+        self._ignore_barriers_until: float = 0.0
+        self._onward: tuple[tuple[float, float], float] = ((0.0, 0.0), 0.0)  # direção depois da barreira, até quando
         self._unstuck_phase_until: float = 0.0
+        self._unstuck_hit_until: float = 0.0
+        self._unstuck_hit_dir: tuple[float, float] = (0.0, -1.0)
         self._unstuck_back_until: float = 0.0
         self._unstuck_back_dir: tuple[float, float] = (-1.0, 0.0)
         self._unstuck_alt_dir: tuple[float, float] = (0.0, -1.0)
+        self._floor_seen: bool = False  # a grade do frame atual veio do modelo de chão
+        self._grid: NavGrid | None = None
         self._path: NavPath | None = None  # caminho A* seguido no frame atual
         self._route: np.ndarray | None = None  # o do frame anterior, em pontos do mapa
 
     def step(self, frame: np.ndarray, hud: HudState) -> None:
+        began = perf_counter()
         if frame.shape[1] > VIEW_W:
             # Uma redução só, aqui, em vez de cada busca de template reduzir a tela cheia de novo
             frame = cv2.resize(frame, (VIEW_W, VIEW_H), interpolation=cv2.INTER_AREA)
@@ -211,23 +300,22 @@ class MicroFSM:
         self.spikes.update(frame, memory, now)
         self.exit_gate.update(frame, memory)
         self.fire.update(frame, memory)
-        passages = self.passages.update(frame, memory) + self.spikes.boxes(frame, memory, spikes=True)
-        mask = self.navigator.build_obstacle_mask(
-            frame, detections, wall_memory=self.odometry.walls, passages=passages
-        )
+        mask, grid = self._build_grid(frame, detections)
         rays = self.navigator.scan(mask)
-        grid = self.navigator.build_grid(mask)
-        self.navigator.mark_hazards(grid, self.spikes.boxes(frame, memory), (w, frame.shape[0]))
-        self.navigator.mark_danger(grid, self.fire.lanes(memory), (VIEW_W, VIEW_H))
+        fire_lanes = self.fire.lanes(memory)
+        self.navigator.mark_danger(grid, fire_lanes, (VIEW_W, VIEW_H))
         self.navigator.mark_bumps(grid, [(x - memory.world_x, y - memory.world_y) for x, y in memory.bumps])
-        self.navigator.mark_doubtful(grid, self.odometry.walls, detections, (w, frame.shape[0]))
         if self._route is not None:
             self.navigator.mark_route(grid, self._route - (memory.world_x, memory.world_y))
 
+        self.navigator.note_access(grid, memory)
         enemies = self._within_reach(enemies, grid, (w, frame.shape[0]), now)
         if enemies:
             self._enemy_seen_at = now
 
+        scale = VIEW_W / w
+        self._threats = [(e.center[0] * scale - VIEW_W / 2, e.center[1] * scale - VIEW_H / 2) for e in enemies]
+        self._grid = grid
         self._path = None
         self._act(frame, hud, shift, enemies, loots, rays, grid, now)
         self._route = None
@@ -248,6 +336,33 @@ class MicroFSM:
         )
         stuck = self.stuck_recorder.observe(snapshot, now) is not None
         self.frame_collector.observe(snapshot, now, stuck=stuck)
+        self.recorder.observe(
+            snapshot,
+            now,
+            enemies=enemies,
+            traps=self.spikes.traps,
+            fire_lanes=fire_lanes,
+            floor_model=self._floor_seen,
+            barriers=(self._barriers_opened, self._barriers_failed),
+            step_ms=(perf_counter() - began) * 1000,
+        )
+
+    def _build_grid(self, frame: np.ndarray, detections: list[Detection]) -> tuple[np.ndarray, NavGrid]:
+        """Grade do frame pelo modelo de chão ou, sem ele, pelos contornos do cenário."""
+        memory = self.odometry.memory
+        passages = self.passages.update(frame, memory)
+        classes = self.floor.read(frame, (memory.world_x, memory.world_y))
+        self._floor_seen = classes is not None
+        if classes is not None:
+            self.spikes.complete_rows(classes, memory)
+        plates = self.spikes.boxes(frame, memory)
+        solids = self.switches.solid_boxes(memory) + self.spikes.solid_boxes(frame, memory)
+        if classes is not None:
+            return self.navigator.grid_for(frame, detections, passages, plates, classes, solids=solids)
+        passages = passages + self.spikes.boxes(frame, memory, spikes=True)
+        mask, grid = self.navigator.grid_for(frame, detections, passages, plates, None, self.odometry.walls, solids)
+        self.navigator.mark_doubtful(grid, self.odometry.walls, detections, (frame.shape[1], frame.shape[0]))
+        return mask, grid
 
     def _act(
         self,
@@ -270,6 +385,11 @@ class MicroFSM:
         # 1. Manobra ativa de desvio de parede (recua brevemente e segue numa nova direção livre)
         if now < self._unstuck_phase_until:
             self.state = MicroState.UNSTUCK
+            if now < self._unstuck_hit_until:
+                self._walk(self._unstuck_hit_dir, now)
+                if now >= self._next_attack_at and self.controller.tap("weapon_1"):
+                    self._next_attack_at = now + self.attack_cooldown
+                return
             direction = self._unstuck_back_dir if now < self._unstuck_back_until else self._unstuck_alt_dir
             self._walk(direction, now)
             return
@@ -278,18 +398,24 @@ class MicroFSM:
         if hud.hp_ratio <= self.retreat_hp_threshold and enemies:
             self.state = MicroState.RETREAT_AND_HEAL
             if hud.hp_ratio <= self.potion_hp_threshold and now >= self._next_potion_at:
-                self.controller.press("potion_1")
+                self.controller.tap("potion_1")
                 self._next_potion_at = now + 2.0
             if hud.rampage_ready:
-                self.controller.press("rampage")
+                self.controller.tap("rampage")
             dx, dy = self._away_from_enemies(player_center, enemies)
             # Fugindo não dá para esperar: descarta as direções que levam a espinhos, se sobrar alguma
             memory = self.odometry.memory
             safe_rays = [r for r in rays if self.spikes.blocks((r.dx, r.dy), memory, now) is None]
-            sx, sy = self.navigator.steer((dx, dy), safe_rays or rays)
+            sx, sy = self.switches.keep_out(self.navigator.steer((dx, dy), safe_rays or rays), memory)
             moving = self.controller.set_movement(sx, sy)
             self._check_stuck(shift, moving, (sx, sy))
             return
+
+        # Inimigos que só se alcançam através de caixotes: abre passagem em vez de empurrá-los
+        if enemies and self._barrier_before(enemies, frame, grid, now):
+            assert self._breach is not None
+            if self._cross_barrier(self._breach, frame, shift, grid, now):
+                return
 
         # 3. Inimigos visíveis: primeiro PERSEGUE (sem bater no ar), só ATACA dentro do alcance
         if enemies:
@@ -328,7 +454,7 @@ class MicroFSM:
                 self.state = MicroState.COMBAT
                 self._chase_bumps = 0
                 if hud.rampage_ready:
-                    self.controller.press("rampage")
+                    self.controller.tap("rampage")
 
                 # Continua se aproximando suavemente até distância corpo a corpo para manter direção voltada ao alvo
                 moving = self._walk((dx, dy) if dist > melee_stop_px else (0.0, 0.0), now)
@@ -353,27 +479,16 @@ class MicroFSM:
                         for e in enemies
                         if math.hypot(e.center[0] - player_center[0], e.center[1] - player_center[1]) <= attack_range_px * 1.4
                     )
-                    self.controller.press("weapon_2" if nearby_count >= 3 else "weapon_1", duration=0.03)
-                    self._next_attack_at = now + self.attack_cooldown
+                    if self.controller.tap("weapon_2" if nearby_count >= 3 else "weapon_1"):
+                        self._next_attack_at = now + self.attack_cooldown
                 return
 
         if self._rest(hud, grid, now):
             return
 
-        # 4. Pisar no botão de chão (placa de pressão) para liberar portões quando não há inimigos
-        if self.screen_detector is not None and now >= self._ignore_switch_until:
-            switch = self._find_switch(frame)
-            if switch is not None:
-                self.state = MicroState.STEP_ON_SWITCH
-                (sx, sy), gave_up = self._steer_to(
-                    (switch[0], switch[1]), (w, h), grid, rays, now, clear_radius=SWITCH_CLEAR_RADIUS
-                )
-                moving = self._walk((sx, sy), now)
-                if gave_up or self._spike_wait_expired(now):
-                    self._ignore_switch_until = now + 3.0
-                else:
-                    self._check_stuck(shift, moving, (sx, sy), perpendicular=True)
-                return
+        # 4. Pisar no botão de chão que está sozinho na sala, que pode abrir um portão
+        if self._go_to_switch(frame, shift, grid, rays, now):
+            return
 
         # Portão de saída à vista e nenhum inimigo por perto: conclui a fase
         if self._go_to_exit(shift, (w, h), grid, rays, now):
@@ -397,12 +512,23 @@ class MicroFSM:
                     self._ignore_loot_until = now + 3.0
                 return
 
-        # 6. Exploração pelo A* com inércia de direção (mantém o rumo escolhido até encontrar parede/alvo)
+        # 6. Passagem em curso por uma barreira quebrável
+        if self._breach is not None and self._cross_barrier(self._breach, frame, shift, grid, now):
+            return
+
+        # 7. Exploração pelo A* com inércia de direção (mantém o rumo escolhido até encontrar parede/alvo)
         self.state = MicroState.EXPLORE
         pref_dir = EXPLORE_DIRECTIONS[self._explore_idx]
         path = self.navigator.plan_explore(
             grid, preferred=pref_dir, current_heading=self._current_heading, memory=self.odometry.memory
         )
+        if self._find_barrier(frame, grid, now):
+            assert self._breach is not None
+            if self._cross_barrier(self._breach, frame, shift, grid, now):
+                return
+        returning, back = self._return_to_barrier(grid, now)
+        if returning:
+            path = back
         self._path = path
         if path is not None:
             sx, sy = path.direction
@@ -416,10 +542,15 @@ class MicroFSM:
                 current_heading=self._current_heading,
             )
             self._current_heading = (sx, sy)
+        if now < self._onward[1] and self.odometry.memory.goal is None:
+            sx, sy = self._onward[0]  # voltar pelo vão recém-aberto esconderia a fileira seguinte
+        if returning and path is None:
+            sx, sy = 0.0, 0.0  # chegou: espera a busca reconhecer a barreira
         moving = self._walk((sx, sy), now)
-        if self.state == MicroState.WAIT_SPIKES:
+        if self.state == MicroState.WAIT_SPIKES or returning:
             self._chasing_seconds = 0.0  # esperar não é falta de progresso
-            self._backtrack = (None, 0.0, now)
+            trail = self.odometry.memory.trail
+            self._backtrack = (trail.target, trail.remaining, now)
         self._check_backtrack(now)
         stuck = self._check_stuck(shift, moving, (sx, sy))
         stalled = self._spike_wait_expired(now) or self._exploration_stalled(now)
@@ -433,6 +564,309 @@ class MicroFSM:
                 # Na borda da tela, o que se busca fica depois da célula de chegada
                 offset = memory.goal[0] - memory.world_x, memory.goal[1] - memory.world_y
             memory.report_failure(*offset, count=count)
+
+    def _find_barrier(self, frame: np.ndarray, grid: NavGrid, now: float) -> bool:
+        """Procura peças quebráveis que fechem o caminho. Devolve se achou e é hora de abri-las.
+
+        Uma barreira à vista vem antes de voltar a um ponto distante. Com área nova alcançável, só a guarda.
+        """
+        memory = self.odometry.memory
+        busy = memory.goal is not None
+        if now < self._ignore_barriers_until:
+            return False
+        self._breach_searches += 1
+        if self._breach_searches % (BARRIER_NOTE_FRAMES if busy else BARRIER_SEARCH_FRAMES):
+            return False
+        self._search_pieces(frame, grid)
+        boxes = [piece.box(memory) for piece in self.barriers.pieces]
+        goal = self.navigator.find_breach(grid, boxes, self._floor_seen, memory)
+        self._breach_votes = self._breach_votes + 1 if goal is not None else 0
+        if goal is None or self._breach_votes < BARRIER_CONFIRMATIONS:
+            return False
+        self._breach_votes = 0
+        goal = memory.world_x + goal[0], memory.world_y + goal[1]
+        if self._pending_near(goal) is None:
+            self._pending_barriers.append(PendingBarrier(goal, memory.trail.here))
+        if busy:
+            return False
+        self._breach = Breach(goal, progress_at=now, last_at=now)
+        logger.info("Caminho fechado por obstáculos quebráveis. Indo abrir passagem.")
+        return True
+
+    def _search_pieces(self, frame: np.ndarray, grid: NavGrid) -> None:
+        # Só o modelo de chão distingue uma peça encoberta de uma que quebrou
+        still_there = partial(self.navigator.looks_solid, grid, feet=True) if self._floor_seen else None
+        self.barriers.search(frame, self.odometry.memory, still_there)
+
+    def _barrier_before(self, enemies: list[Detection], frame: np.ndarray, grid: NavGrid, now: float) -> bool:
+        """Os inimigos só se alcançam quebrando uma barreira? Nesse caso, deixa a travessia dela em curso."""
+        memory, (h, w) = self.odometry.memory, frame.shape[:2]
+        if now < self._ignore_barriers_until:
+            return False
+        ordered = sorted(enemies, key=lambda e: math.hypot(e.center[0] - w // 2, e.center[1] - h // 2))
+        if math.hypot(ordered[0].center[0] - w // 2, ordered[0].center[1] - h // 2) <= w * MELEE_RATIO:
+            return False
+        crossing = self._breach is not None and now - self._breach.last_at <= INTERRUPTED_SECONDS
+        self._enemy_searches += 1
+        if self._enemy_searches % BARRIER_SEARCH_FRAMES:
+            return crossing and self._enemies_behind
+        self._search_pieces(frame, grid)
+        boxes = [piece.box(memory) for piece in self.barriers.pieces]
+        targets = [(enemy.center[0] / w, enemy.center[1] / h) for enemy in ordered[:4]]
+        feet = self._floor_seen
+        behind = None
+        if boxes and not any(self.navigator.reaches_around(grid, boxes, feet, target) for target in targets):
+            behind = next((t for t in targets if self.navigator.closes_way_to(grid, boxes, feet, t)), None)
+        confirmed, self._enemies_behind = self._enemies_behind, behind is not None
+        if behind is None:
+            return False
+        if crossing:
+            return True
+        if not confirmed:
+            return False  # não muda de plano por algo visto uma vez só
+        x, y = (behind[0] - 0.5) * VIEW_W, (behind[1] - 0.5) * VIEW_H
+        self._breach = Breach((memory.world_x + x, memory.world_y + y), progress_at=now, last_at=now, known=True)
+        logger.info("Inimigos atrás de obstáculos quebráveis. Indo abrir passagem.")
+        return True
+
+    def _is_closed(self, goal: tuple[float, float], grid: NavGrid) -> bool:
+        """Este ponto do mapa só se alcança quebrando as peças conhecidas?"""
+        memory = self.odometry.memory
+        boxes = [piece.box(memory) for piece in self.barriers.pieces]
+        target = 0.5 + (goal[0] - memory.world_x) / VIEW_W, 0.5 + (goal[1] - memory.world_y) / VIEW_H
+        return self.navigator.closes_way_to(grid, boxes, self._floor_seen, target)
+
+    def _pending_near(self, goal: tuple[float, float]) -> PendingBarrier | None:
+        return next((p for p in self._pending_barriers if math.dist(p.goal, goal) < SAME_BARRIER_RADIUS), None)
+
+    def _return_to_barrier(self, grid: NavGrid, now: float) -> tuple[bool, NavPath | None]:
+        """Sem mais nada livre a explorar, volta a uma barreira vista e não aberta.
+
+        Devolve se está voltando e o caminho, que é None depois de chegar. Vem antes de cruzar espinhos.
+        """
+        memory = self.odometry.memory
+        trail = memory.trail
+        free_target = trail.target is not None and not trail.target[1]
+        if memory.goal is not None or free_target or trail.crossing is not None or now < self._ignore_barriers_until:
+            return False, None
+        self._pending_barriers = [
+            p for p in self._pending_barriers  # se ele já andou por lá, entrou por outro caminho
+            if all(math.dist(p.goal, node) > trail.ARRIVAL_RADIUS for node in trail.nodes)
+        ]
+        resumed = now - self._returning_at > INTERRUPTED_SECONDS
+        for pending in list(self._pending_barriers):
+            found = trail.route_to(pending.node)
+            if found is None:
+                self._pending_barriers.remove(pending)
+                continue
+            route, remaining = found
+            if resumed or pending.progress_at == 0.0:
+                if remaining > trail.ARRIVAL_RADIUS:
+                    logger.info("Voltando %.0f px até uma barreira que ficou fechada.", remaining)
+                pending.nearest, pending.progress_at, pending.arrived_at = math.inf, now, None
+            self._returning_at = now
+            if remaining < pending.nearest - BACKTRACK_MIN_PROGRESS:
+                pending.nearest, pending.progress_at = remaining, now
+            x, y = trail.nodes[pending.node][0] - memory.world_x, trail.nodes[pending.node][1] - memory.world_y
+            if math.hypot(x, y) <= trail.ARRIVAL_RADIUS:
+                pending.arrived_at = now if pending.arrived_at is None else pending.arrived_at
+                if self._is_closed(pending.goal, grid):
+                    self._breach = Breach(pending.goal, progress_at=now, last_at=now, known=True)
+                    logger.info("De volta à barreira. Indo abrir passagem.")
+                    return True, None
+                if now - pending.arrived_at < BARRIER_WAIT_SECONDS:
+                    return True, None
+            elif now - pending.progress_at < BACKTRACK_STALL_SECONDS:
+                path = self.navigator.follow_route(grid, [(a - memory.world_x, b - memory.world_y) for a, b in route])
+                return path is not None, path
+            self._count_try(pending)
+        return False, None
+
+    def _count_try(self, pending: PendingBarrier) -> None:
+        pending.tries += 1
+        pending.progress_at = 0.0
+        self._pending_barriers.remove(pending)
+        if pending.tries < BARRIER_MAX_TRIES:
+            self._pending_barriers.append(pending)  # depois das outras
+
+    def _cross_barrier(
+        self, breach: Breach, frame: np.ndarray, shift: CameraShift | None, grid: NavGrid, now: float
+    ) -> bool:
+        """Vai até a barreira e a atravessa golpeando. Devolve se assumiu o frame."""
+        if now - breach.last_at > INTERRUPTED_SECONDS:
+            self._breach = None  # um combate pode tê-lo levado para longe: avalia de novo
+            return False
+        breach.last_at = now
+        breach.frames += 1
+        if breach.frames % (2 * BARRIER_SEARCH_FRAMES) == 0:
+            self._search_pieces(frame, grid)  # de perto aparecem peças que estavam fora da tela
+            if breach.heading is None and not self._still_closes(breach, grid):
+                self._give_up_barrier(now, "De perto, os obstáculos não fecham nada.", BARRIER_DOUBT_SECONDS)
+                return False
+
+        if breach.heading is None:
+            direction = self._approach_barrier(breach, grid, now)
+        else:
+            direction = self._push_through(breach, now)
+        if direction is None:
+            return False
+
+        self.state = MicroState.BREAK_BARRIER
+        moving = self._walk(direction, now)
+        if self._spike_wait_expired(now):
+            self._give_up_barrier(now, "Os espinhos impedem de chegar à barreira.")
+        elif self.state == MicroState.WAIT_SPIKES:
+            breach.progress_at = now  # esperar não é falta de progresso
+        elif breach.heading is None:
+            self._check_stuck(shift, moving, direction, perpendicular=True)
+        else:
+            self.stuck_detector.reset()  # parado contra a peça é o esperado
+            if now >= self._next_attack_at and self.controller.tap("weapon_1"):
+                self._next_attack_at = now + self.attack_cooldown
+                breach.hits += 1
+        return True
+
+    def _still_closes(self, breach: Breach, grid: NavGrid) -> bool:
+        """Confere no caminho se há mesmo área nova depois das peças. Tolera uma falha isolada."""
+        memory = self.odometry.memory
+        boxes = [piece.box(memory) for piece in self.barriers.pieces]
+        if breach.known:
+            found = self._is_closed(breach.goal, grid)
+        else:
+            found = self.navigator.find_breach(grid, boxes, self._floor_seen, memory) is not None
+        breach.doubts = 0 if found else breach.doubts + 1
+        return breach.doubts < BARRIER_CONFIRMATIONS
+
+    def _approach_barrier(self, breach: Breach, grid: NavGrid, now: float) -> tuple[float, float] | None:
+        """Direção até a barreira, ou None se desistiu. Ao encostar, define para onde golpear."""
+        memory, feet = self.odometry.memory, self._floor_seen
+        boxes = [piece.box(memory) for piece in self.barriers.pieces]
+        opened = self.navigator.without(grid, boxes, feet)
+        target = (
+            0.5 + (breach.goal[0] - memory.world_x) / VIEW_W,
+            0.5 + (breach.goal[1] - memory.world_y) / VIEW_H,
+        )
+        path = self.navigator.plan_to(opened, target)
+        if path is None:
+            breach.lost_frames += 1
+            if breach.lost_frames > BARRIER_LOST_FRAMES:
+                self._give_up_barrier(now, "Perdi o caminho pela barreira.")
+                return None
+            # De perto, o ponto escolhido de longe pode ter se mostrado uma parede
+            goal = self.navigator.find_breach(grid, boxes, feet, memory)
+            if goal is not None:
+                breach.goal = memory.world_x + goal[0], memory.world_y + goal[1]
+            return self.controller.direction  # uma falha de poucos frames não o faz recuar
+        breach.lost_frames = 0
+        self._path = path
+        if len(path.cells) < breach.best:
+            breach.best, breach.progress_at = len(path.cells), now
+        elif now - breach.progress_at >= BARRIER_STALL_SECONDS:
+            self._give_up_barrier(now, "Não consegui chegar à barreira.")
+            return None
+
+        offsets = [self.navigator.cell_offset(grid, *cell) for cell in path.cells]
+        ahead = self._pieces_along(offsets, feet)
+        if not ahead:
+            self._give_up_barrier(now, "De perto, os obstáculos não fecham nada.", BARRIER_DOUBT_SECONDS)
+            return None
+        x, y = min((self._gap_to(piece, feet) for piece in ahead), key=lambda gap: math.hypot(*gap))
+        if math.hypot(x, y) > BARRIER_REACH:
+            return path.direction
+        # De frente para a fileira, e não em diagonal, porque o golpe sai na direção em que ele anda
+        if (x, y) == (0.0, 0.0):
+            x, y = offsets[min(3, len(offsets) - 1)]
+        if abs(x) < BODY_HALF or abs(y) >= abs(x):
+            breach.heading = (0.0, math.copysign(1.0, y))
+        else:
+            breach.heading = (math.copysign(1.0, x), 0.0)
+        breach.best, breach.progress_at = math.inf, now
+        return self._push_through(breach, now)
+
+    def _push_through(self, breach: Breach, now: float) -> tuple[float, float] | None:
+        """Direção para atravessar golpeando, ou None se já passou ou desistiu.
+
+        De perto, o corpo e o nome do personagem encobrem as peças. Por isso a prova de que a barreira abriu é a
+        câmera mostrar que ele passou por ela, e não deixar de reconhecê-la.
+        """
+        assert breach.heading is not None
+        remaining = self._distance_to_clear(breach)
+        if remaining <= 0.0:
+            self._finish_barrier(breach, now)
+            return None
+        if remaining < breach.best - BARRIER_MIN_PROGRESS:
+            breach.best, breach.progress_at, breach.hits = remaining, now, 0
+        elif breach.hits >= BARRIER_MAX_HITS or now - breach.progress_at >= BARRIER_STALL_SECONDS:
+            self._give_up_barrier(now, f"A barreira não abriu com {breach.hits} golpes.")
+            return None
+        return breach.heading
+
+    def _distance_to_clear(self, breach: Breach) -> float:
+        """Quanto falta andar para deixar para trás todas as peças que estão na frente dele, em fileiras coladas."""
+        assert breach.heading is not None
+        memory, (hx, hy) = self.odometry.memory, breach.heading
+        known = {(piece.x, piece.y) for piece in breach.lane}
+        candidates = breach.lane + [p for p in self.barriers.pieces if (p.x, p.y) not in known]
+        spans = []
+        for piece in candidates:
+            x1, y1, x2, y2 = self.navigator.piece_area(piece.box(memory), self._floor_seen)
+            x1, x2, y1, y2 = x1 - VIEW_W / 2, x2 - VIEW_W / 2, y1 - VIEW_H / 2, y2 - VIEW_H / 2
+            side, along = ((x1, x2), (y1 * hy, y2 * hy)) if hy else ((y1, y2), (x1 * hx, x2 * hx))
+            if side[0] < BODY_HALF and side[1] > -BODY_HALF:
+                spans.append((min(along), max(along), piece))
+        spans.sort(key=lambda span: span[0])
+        end = 0.0
+        breach.lane = []
+        for near, far, piece in spans:
+            # Uma fileira separada da anterior fica para depois: entre as duas pode haver outra saída
+            if near > max(end, 0.0) + BARRIER_REACH:
+                break
+            end = max(end, far)
+            breach.lane.append(piece)
+        return end
+
+    def _finish_barrier(self, breach: Breach, now: float) -> None:
+        assert breach.heading is not None
+        logger.info("Passagem aberta. Seguindo a exploração.")
+        self._barriers_opened += 1
+        self.odometry.memory.forgive(*breach.goal)
+        pending = self._pending_near(breach.goal)
+        if pending is not None:
+            self._pending_barriers.remove(pending)
+        self._breach = None
+        self._breach_searches = BARRIER_SEARCH_FRAMES - 1  # procura a fileira seguinte já no próximo frame
+        self._onward = breach.heading, now + BARRIER_ONWARD_SECONDS
+        self._current_heading = breach.heading
+
+    def _give_up_barrier(self, now: float, reason: str, retry: float = BARRIER_RETRY_SECONDS) -> None:
+        logger.info("%s Tentando de novo em %.0f s.", reason, retry)
+        self._barriers_failed += retry >= BARRIER_RETRY_SECONDS  # uma dúvida não é uma barreira que resistiu
+        pending = None if self._breach is None else self._pending_near(self._breach.goal)
+        if pending is not None:
+            self._count_try(pending)
+        self._breach = None
+        self._ignore_barriers_until = now + retry
+
+    def _pieces_along(self, offsets: list[tuple[float, float]], feet: bool) -> list[Piece]:
+        """Peças que o corpo do personagem tocaria ao seguir estes pontos, relativos a ele."""
+        # Sem o ponto de partida: uma peça ao lado dele já não está no caminho
+        points = np.array(offsets[1:] or offsets) + (VIEW_W / 2, VIEW_H / 2)
+        found = []
+        for piece in self.barriers.pieces:
+            x1, y1, x2, y2 = self.navigator.piece_area(piece.box(self.odometry.memory), feet)
+            touches = (
+                (points[:, 0] > x1 - BODY_HALF) & (points[:, 0] < x2 + BODY_HALF)
+                & (points[:, 1] > y1 - BODY_HALF / 2) & (points[:, 1] < y2 + BODY_HALF / 2)
+            )
+            if touches.any():
+                found.append(piece)
+        return found
+
+    def _gap_to(self, piece: Piece, feet: bool) -> tuple[float, float]:
+        """Vetor do personagem até o ponto mais próximo da peça."""
+        x1, y1, x2, y2 = self.navigator.piece_area(piece.box(self.odometry.memory), feet)
+        cx, cy = VIEW_W / 2, VIEW_H / 2
+        return min(max(cx, x1), x2) - cx, min(max(cy, y1), y2) - cy
 
     def _within_reach(
         self, enemies: list[Detection], grid: NavGrid, frame_size: tuple[int, int], now: float
@@ -458,12 +892,34 @@ class MicroFSM:
             return reachable
         return enemies if now - self._reached_at < REACH_GRACE_SECONDS else []
 
-    def _find_switch(self, frame: np.ndarray) -> tuple[int, int, float] | None:
-        """Botão de chão na tela. Procura a cada SWITCH_SEARCH_FRAMES e repete o resultado nos outros."""
-        if self.screen_detector is not None and self._switch_searches % SWITCH_SEARCH_FRAMES == 0:
-            self._switch = self.screen_detector.find_template(frame, "floor_switch", threshold=0.72)
+    def _go_to_switch(
+        self, frame: np.ndarray, shift: CameraShift | None, grid: NavGrid, rays: list[RayResult], now: float
+    ) -> bool:
+        """Procura botões de chão e vai até o que ainda vale pisar. Devolve se assumiu o frame."""
+        memory = self.odometry.memory
+        if self._switch_searches % SWITCH_SEARCH_FRAMES == 0:
+            self.switches.search(frame, memory)
+            self.switches.find_cages(self.spikes)
         self._switch_searches += 1
-        return self._switch
+        if now < self._ignore_switch_until:
+            return False
+        switch = self.switches.target(memory)
+        if switch is None or not self.switches.pursue(switch, memory, now):
+            return False
+
+        self.state = MicroState.STEP_ON_SWITCH
+        h, w = frame.shape[:2]
+        # O centro da tela é o tronco, e quem pisa são os pés
+        x = VIEW_W / 2 + switch.x - memory.world_x
+        y = VIEW_H / 2 + switch.y - memory.world_y - self.spikes.FEET_Y
+        target = round(x * w / VIEW_W), round(y * h / VIEW_H)
+        direction, gave_up = self._steer_to(target, (w, h), grid, rays, now, clear_radius=SWITCH_CLEAR_RADIUS)
+        moving = self._walk(direction, now)
+        if gave_up or self._spike_wait_expired(now):
+            self._ignore_switch_until = now + SWITCH_RETRY_SECONDS
+        else:
+            self._check_stuck(shift, moving, direction, perpendicular=True)
+        return True
 
     def _rest(self, hud: HudState, grid: NavGrid, now: float) -> bool:
         """Para e recupera vida, se ela está baixa e nada o ameaça. Devolve se assumiu o frame."""
@@ -537,7 +993,32 @@ class MicroFSM:
     def _walk(self, direction: tuple[float, float], now: float) -> bool:
         """Anda na direção dada, mas para e espera antes de uma placa com os espinhos para cima."""
         memory = self.odometry.memory
-        distance = self.spikes.blocks(direction, memory, now)
+        wants_to_move = direction != (0.0, 0.0)
+        if wants_to_move:
+            direction = self.spikes.keep_off(self.switches.keep_out(direction, memory), memory)
+        if not self.spikes.on_plate(memory, margin=self._plate_heading is not None):
+            if self._plate_heading is not None:
+                self.spikes.finish_crossing()
+            self._plate_heading = None
+        elif self._plate_heading is None:
+            if direction != (0.0, 0.0):
+                self._plate_heading = direction
+                logger.info("Atravessando os espinhos.")
+        elif self.state != MicroState.UNSTUCK:
+            # Parar, lutar ou dar meia-volta em cima delas é o pior: termina de sair pelo lado para onde ia
+            x, y = self._plate_heading
+            if direction == (0.0, 0.0) or direction[0] * x + direction[1] * y < -1e-6:
+                direction = self._plate_heading
+        if wants_to_move and direction == (0.0, 0.0):
+            self.controller.set_movement(0.0, 0.0)
+            return True  # como diante de uma parede: sem sair do lugar, conta como travado
+        route = []
+        if self._path is not None and self._grid is not None:
+            route = [self.navigator.cell_offset(self._grid, *cell) for cell in self._path.cells[1:]]
+        waiting = self._spike_wait_since is not None and now - self._spike_wait_last_at <= 1.0
+        patient = not waiting or now - (self._spike_wait_since or now) < THREAT_WAIT_SECONDS
+        threats = self._threats if patient else []
+        distance = self.spikes.blocks(direction, memory, now, route, threats)
         if distance is None:
             return self.controller.set_movement(*direction)
 
@@ -550,6 +1031,8 @@ class MicroFSM:
         # Perto demais, o próprio corpo encobre a placa e o estado dela nunca seria lido
         if self.spikes.too_close(distance, direction) and self.spikes.blocks(back, memory, now) is None:
             self.controller.set_movement(*back)
+        elif self.spikes.too_far(distance, direction):
+            self.controller.set_movement(*direction)
         else:
             self.controller.set_movement(0.0, 0.0)
         return False
@@ -623,7 +1106,7 @@ class MicroFSM:
         """Desiste do ponto de retorno se faz tempo que o personagem não chega mais perto dele."""
         trail = self.odometry.memory.trail
         target, best, progress_at = self._backtrack
-        interrupted = now - self._explored_at > 2.0
+        interrupted = now - self._explored_at > INTERRUPTED_SECONDS
         if interrupted or trail.target != target or trail.remaining < best - BACKTRACK_MIN_PROGRESS:
             if trail.target is not None and trail.target != target:
                 logger.info("Sem área nova aqui. Voltando %.0f px pelo caminho já andado.", trail.remaining)
@@ -638,7 +1121,7 @@ class MicroFSM:
         # Combate e loot interrompem a exploração sem que isso seja falta de progresso
         elapsed = now - self._explored_at
         self._explored_at = now
-        if elapsed > 2.0 or memory.discovered != self._discovered:
+        if elapsed > INTERRUPTED_SECONDS or memory.discovered != self._discovered:
             self._discovered = memory.discovered
             self._chasing_seconds = 0.0
             return False
@@ -677,8 +1160,8 @@ class MicroFSM:
             # Já na célula do alvo: termina a aproximação em linha reta
             return (path.direction if len(path.cells) > 1 else (dx, dy)), False
 
-        # A contagem sobrevive à manobra de destravamento (1.65s), mas não a uma pausa maior
-        if self._isolated_since is None or now - self._isolated_last_at > 2.0:
+        # A contagem sobrevive à manobra de destravamento, mas não a uma pausa maior
+        if self._isolated_since is None or now - self._isolated_last_at > INTERRUPTED_SECONDS:
             self._isolated_since = now
         self._isolated_last_at = now
         gave_up = now - self._isolated_since >= ISOLATED_TIMEOUT_SECONDS
@@ -690,13 +1173,15 @@ class MicroFSM:
     def _trigger_unstuck(self, current_dir: tuple[float, float], perpendicular: bool = False) -> None:
         # 0) Tenta quebrar caixas/barris destrutíveis à frente antes de recuar e contornar
         self.controller.set_movement(*current_dir)
-        self.controller.press("weapon_1", duration=0.03)
-        self.controller.press("weapon_1", duration=0.03)
-
+        self.controller.tap("weapon_1")
         now = time.monotonic()
+        self._next_attack_at = now + self.attack_cooldown
+        self._unstuck_hit_dir = current_dir
+        self._unstuck_hit_until = now + UNSTUCK_HIT_SECONDS
+
         # 1) Recua 0.25s na direção oposta para desencostar da parede
         self._unstuck_back_dir = (-current_dir[0], -current_dir[1])
-        self._unstuck_back_until = now + 0.25
+        self._unstuck_back_until = self._unstuck_hit_until + 0.25
 
         # 2) Contorna perpendicularmente ao muro (alternando esquerda/direita) ou rotaciona exploração
         if perpendicular:
@@ -708,7 +1193,7 @@ class MicroFSM:
             self._explore_idx = (self._explore_idx + 1) % len(EXPLORE_DIRECTIONS)
             self._unstuck_alt_dir = EXPLORE_DIRECTIONS[self._explore_idx]
 
-        self._unstuck_phase_until = now + UNSTUCK_SECONDS
+        self._unstuck_phase_until = self._unstuck_hit_until + UNSTUCK_SECONDS
         self._current_heading = self._unstuck_alt_dir
         self.stuck_detector.reset()
         self.stuck_recorder.note_unstuck(now)

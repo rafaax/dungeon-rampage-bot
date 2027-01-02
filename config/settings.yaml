@@ -4,6 +4,9 @@ window:
   capture_backend: "dxcam"
   expected_width: 1280
   expected_height: 720
+  # true: joga com a janela sem foco e até coberta por outras, mas não minimizada. As teclas e os cliques vão direto
+  # para ela, sem mexer no teclado nem no cursor. false: o jogo precisa estar em foco.
+  background: false
 
 loop:
   target_fps: 20
@@ -21,6 +24,11 @@ controls:
   potion_1: "1"
   potion_2: "2"
   rampage: "b"
+
+input:
+  # Quanto tempo as teclas de golpe, poção e rampage ficam apertadas. O bot as solta no primeiro frame depois disso.
+  # Aumente se o jogo deixar de registrar golpes. Mantenha abaixo de attack_cooldown_seconds.
+  tap_seconds: 0.12
 
 # Regiões normalizadas [x1, y1, x2, y2] (0.0 a 1.0) relativas à janela do jogo
 hud_rois:
@@ -56,6 +64,12 @@ combat:
   stuck_timeout_seconds: 0.55
   min_camera_shift: 0.35
 
+# Modelo que reconhece o chão andável (src/tools/train_floor.py), treinado só com a Knight Fortress. Desligado,
+# sem o arquivo ou em um frame que ele não entende, o bot usa a grade de contornos.
+floor_model:
+  enabled: true
+  path: "models/floor.pt"
+
 # Snapshot anotado em logs/stuck/ quando o bot fica preso, para diagnóstico
 stuck_recorder:
   enabled: true
@@ -73,3 +87,11 @@ frame_collector:
   interval_seconds: 5.0
   min_distance: 200 # só guarda outra depois de andar isto, em pixels de uma tela 1280x720
   max_files: 1500 # ao chegar aqui, para de guardar em vez de apagar as antigas
+
+# Gravação de cada partida em logs/runs/, para diagnóstico: log, decisão de cada frame, imagens limpas e resumo.
+# Veja a tabela com: python -m src.tools.run_report
+run_recorder:
+  enabled: true
+  image_interval_seconds: 0.75
+  jpeg_quality: 80
+  max_images_mb: 3000 # ao passar disto, apaga as imagens das partidas mais antigas. Os dados e logs ficam.

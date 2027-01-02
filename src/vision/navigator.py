@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import heapq
 import math
@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from src.vision.detector import Detection
+from src.vision.floor import FLOOR, SPIKES
 from src.vision.odometry import VIEW_H, VIEW_W, ExplorationMemory
 from src.vision.wall_memory import WallMemory
 
@@ -121,6 +122,21 @@ class VisualNavigator:
     # Quanto depois da borda da tela fica o ponto que diz se uma saída leva a área nova
     BEYOND_BORDER = 60
     HOLD_GOAL_FRAMES = 5
+    # A grade fica na altura do centro da tela, que é o tronco. Os pés pisam este tanto abaixo (de 720 px).
+    FEET_BELOW = 25
+    # Folga acima e abaixo de uma peça quebrável, em pixels de uma tela 1280x720: o contorno, a sombra e o erro do
+    # modelo de chão. Menor que isto, sobra uma linha de parede que fecha a passagem.
+    PIECE_MARGIN = 18
+    SPIKE_TIPS = 24
+    # Frames sem caminho até o outro lado dos espinhos antes de desistir de atravessar
+    MAX_CROSSING_LOST = 10
+    NODE_REACHED = 30  # distância em que ele já está no ponto de onde viu a passagem
+    CROSSING_STEP = 80  # quanto empurra o destino que caiu em cima deles, em pixels de uma tela 1280x720
+    # Falha do modelo de chão, menor que qualquer obstáculo de verdade (em pixels da imagem de trabalho)
+    MIN_WALL_AREA = 25
+    FEET_CLEAR = 5
+    # Encostado em um muro abaixo dele, os pés ficam atrás do desenho: até onde procurar o chão à vista
+    MAX_FEET_HIDDEN = 20
 
     def __init__(
         self,
@@ -229,6 +245,96 @@ class VisualNavigator:
 
         return mask
 
+    def grid_for(
+        self,
+        frame: np.ndarray,
+        detections: Sequence[Detection],
+        passages: Sequence[tuple[int, int, int, int]],
+        plates: Sequence[tuple[int, int, int, int]],
+        classes: np.ndarray | None,
+        wall_memory: WallMemory | None = None,
+        solids: Sequence[tuple[int, int, int, int]] = (),
+    ) -> tuple[np.ndarray, NavGrid]:
+        """Máscara e grade do frame, com os espinhos marcados: por classes, se houver, ou pelos contornos.
+
+        solids são áreas do chão que valem como parede, mesmo que pareçam livres.
+        """
+        height, width = frame.shape[:2]
+        if classes is None:
+            mask = self.build_obstacle_mask(frame, detections, wall_memory, passages)
+        else:
+            # As placas estão no chão, e a grade, na altura do tronco
+            rise = round(self.FEET_BELOW * height / VIEW_H)
+            plates = [(x1, max(0, y1 - rise), x2, max(0, y2 - rise)) for x1, y1, x2, y2 in plates]
+            # Levantados, os espinhos cobrem uma faixa acima da placa, que também é chão
+            tips = round(self.SPIKE_TIPS * height / VIEW_H)
+            free = [(x1, max(0, y1 - tips), x2, y2) for x1, y1, x2, y2 in plates]
+            mask = self.build_floor_mask(classes, (width, height), [*passages, *free])
+            solids = [(x1, max(0, y1 - rise), x2, max(0, y2 - rise)) for x1, y1, x2, y2 in solids]
+        scale_x, scale_y = self.work_w / width, self.work_h / height
+        for x1, y1, x2, y2 in solids:
+            mask[int(y1 * scale_y) : math.ceil(y2 * scale_y), int(x1 * scale_x) : math.ceil(x2 * scale_x)] = self.WALL
+        grid = self.build_grid(mask)
+        self.mark_hazards(grid, plates, (width, height))
+        if classes is not None:
+            self.mark_spike_cells(grid, classes)
+        if solids and grid.hazard is not None:
+            # Um perigo pode ser atravessado, e estas áreas não
+            grid.hazard &= ~self._cells_under(grid, solids, (width, height))
+        return mask, grid
+
+    def build_floor_mask(
+        self, classes: np.ndarray, frame_size: tuple[int, int], passages: Sequence[tuple[int, int, int, int]] = ()
+    ) -> np.ndarray:
+        """Mesma máscara do build_obstacle_mask, a partir das classes do modelo de chão na faixa jogável.
+
+        O modelo já vê o chão por baixo do personagem, do dragão, dos inimigos e do loot, então não precisa
+        da memória de paredes. O portão de saída conta como parede: quem vai até ele é o _go_to_exit.
+        """
+        top, bottom = int(self.HUD_TOP * self.work_h) + 1, int(self.HUD_BOTTOM * self.work_h)
+        walls = (~np.isin(classes, (FLOOR, SPIKES))).astype(np.uint8)
+        walls = cv2.resize(walls, (self.work_w, bottom - top), interpolation=cv2.INTER_NEAREST)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(walls, connectivity=8)
+        specks = stats[:, cv2.CC_STAT_AREA] < self.MIN_WALL_AREA
+        specks[0] = False
+        walls[specks[labels]] = 0
+
+        # Do chão para a altura do tronco. As últimas linhas repetem a borda, que é o que há de mais próximo.
+        rise = round(self.FEET_BELOW * self.work_h / VIEW_H)
+        walls = np.vstack([walls[rise:], np.repeat(walls[-1:], rise, axis=0)])
+        mask = np.zeros((self.work_h, self.work_w), dtype=np.uint8)
+        mask[top:bottom] = walls * self.WALL
+        self._mark_loose(mask)
+
+        scale_x, scale_y = self.work_w / frame_size[0], self.work_h / frame_size[1]
+        for x1, y1, x2, y2 in passages:
+            mask[int(y1 * scale_y) : math.ceil(y2 * scale_y), int(x1 * scale_x) : math.ceil(x2 * scale_x)] = 0
+        self._open_to_nearest_floor(mask)
+        mask[:top] = mask[bottom:] = self.WALL
+        return mask
+
+    def _open_to_nearest_floor(self, mask: np.ndarray) -> None:
+        """Libera o ponto onde o personagem está e, se ele cai em um muro, a ligação até o chão mais próximo."""
+        cx, cy = self.work_w // 2, self.work_h // 2
+        reach = self.MAX_FEET_HIDDEN
+        ys, xs = np.nonzero(mask[cy - reach : cy + reach + 1, cx - reach : cx + reach + 1] == 0)
+        mask[self._around_player(self.FEET_CLEAR, self.FEET_CLEAR, self.FEET_CLEAR)] = 0
+        if xs.size:
+            nearest = int(np.argmin(np.hypot(xs - reach, ys - reach)))
+            end = cx - reach + int(xs[nearest]), cy - reach + int(ys[nearest])
+            cv2.line(mask, (cx, cy), end, 0, 2 * self.FEET_CLEAR)
+
+    def mark_spike_cells(self, grid: NavGrid, classes: np.ndarray) -> None:
+        """Soma aos perigos os espinhos que o modelo viu e nenhum template reconheceu."""
+        first, last = self._playable_rows(grid)
+        rows = last - first + 1
+        spikes = cv2.resize((classes == SPIKES).astype(np.float32), (grid.cols, rows), interpolation=cv2.INTER_AREA)
+        cells = np.zeros(grid.blocked.shape, dtype=bool)
+        rise = round(self.FEET_BELOW * grid.rows / VIEW_H)
+        cells[first : last + 1 - rise] = spikes[rise:] >= 0.5
+        cells[grid.start[1], grid.start[0]] = False
+        grid.hazard = cells if grid.hazard is None else grid.hazard | cells
+
     def _pet_area(self, hsv: np.ndarray) -> np.ndarray:
         """Corpo inteiro do dragão pet, com o dorso marrom, o contorno e a barra de vida.
 
@@ -308,6 +414,12 @@ class VisualNavigator:
     def mark_hazards(grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], frame_size: tuple[int, int]) -> None:
         """Marca áreas (x1, y1, x2, y2) do frame que o A* só deve cruzar se não houver outro caminho."""
         grid.hazard = VisualNavigator._cells_under(grid, boxes, frame_size)
+        # Uma fileira logo depois da borda, já debaixo da HUD, ainda está no caminho de quem sai por ali. Sem
+        # isto, a saída parece livre de longe e perigosa de perto, e o personagem vai e volta entre as duas.
+        first, last = VisualNavigator._playable_rows(grid)
+        reach = math.ceil(VisualNavigator.BEYOND_BORDER * grid.rows / VIEW_H)
+        grid.hazard[first] |= grid.hazard[max(0, first - reach) : first].any(axis=0)
+        grid.hazard[last] |= grid.hazard[last + 1 : last + 1 + reach].any(axis=0)
 
     @staticmethod
     def mark_danger(grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], frame_size: tuple[int, int]) -> None:
@@ -392,6 +504,13 @@ class VisualNavigator:
         clear_radius libera as células ao redor do alvo quando o próprio alvo desenha contornos
         na máscara (caso do botão de chão, que não vem do YOLO).
         """
+        found = self._layer_to(grid, target, clear_radius)
+        return None if found is None else self._make_path(grid, *found)
+
+    def _layer_to(
+        self, grid: NavGrid, target: tuple[float, float], clear_radius: int = 0
+    ) -> tuple[np.ndarray, Cell] | None:
+        """As células bloqueadas da tentativa mais segura que alcança o alvo, e a célula dele."""
         first_row, last_row = self._playable_rows(grid)
         gx = min(max(int(target[0] * grid.cols), 0), grid.cols - 1)
         gy = min(max(int(target[1] * grid.rows), first_row), last_row)
@@ -410,7 +529,7 @@ class VisualNavigator:
             blocked[last_row + 1 :] = True
             blocked[grid.start[1], grid.start[0]] = False
             if self._reachable_from(blocked, grid.start)[gy, gx]:
-                return self._make_path(grid, blocked, (gx, gy))
+                return blocked, (gx, gy)
         return None
 
     def plan_through(self, grid: NavGrid, target: tuple[float, float]) -> NavPath | None:
@@ -439,6 +558,139 @@ class VisualNavigator:
         if path is None or sum(contour[y, x] for x, y in path.cells[1:-2]) > self.MAX_CONTOUR:
             return None
         return path
+
+    def without(self, grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], feet: bool) -> NavGrid:
+        """A mesma grade como se as peças quebráveis destas áreas (em pixels de 1280x720) não existissem.
+
+        Passar por onde elas estão sai caro, para preferir o vão já aberto. feet indica a grade do modelo de chão.
+        """
+        pieces = self._piece_cells(grid, boxes, feet)
+        pieces |= self._slivers(grid.walls, pieces)
+        walls = grid.walls & ~pieces
+        first_row, last_row = self._playable_rows(grid)
+        hud = np.ones(walls.shape, dtype=bool)
+        hud[first_row : last_row + 1] = False
+        openness = cv2.distanceTransform((~walls | hud).astype(np.uint8), cv2.DIST_L2, 3)
+        solid = self._solid_walls(grid) & ~pieces
+
+        def inflated(layer: np.ndarray) -> np.ndarray:
+            blocked = cv2.dilate((layer & ~hud).astype(np.uint8), self._inflate_kernel) > 0
+            blocked |= hud
+            blocked[grid.start[1], grid.start[0]] = False
+            return blocked
+
+        return replace(
+            grid,
+            walls=walls,
+            blocked=inflated(walls),
+            blocked_solid=inflated(solid),
+            openness=openness,
+            loose=pieces & grid.walls if grid.loose is None else (grid.loose | pieces) & grid.walls,
+        )
+
+    @staticmethod
+    def _slivers(walls: np.ndarray, pieces: np.ndarray) -> np.ndarray:
+        """Colunas de uma célula que sobram ao lado das peças, com chão logo depois, quando a borda delas cai no meio
+        de uma célula. Fechariam o vão de uma barreira em pé. Um muro de verdade é mais grosso que isso."""
+        found = np.zeros_like(pieces)
+        rest = walls & ~pieces
+        found[:, 1:-1] |= rest[:, 1:-1] & pieces[:, 2:] & ~walls[:, :-2]
+        found[:, 1:-1] |= rest[:, 1:-1] & pieces[:, :-2] & ~walls[:, 2:]
+        return found
+
+    def closes_way_to(
+        self,
+        grid: NavGrid,
+        boxes: Sequence[tuple[int, int, int, int]],
+        feet: bool,
+        target: tuple[float, float],
+    ) -> bool:
+        """Só se chega a este ponto, em coordenadas normalizadas, quebrando as peças?"""
+        if not boxes or self._layer_to(self.without(grid, boxes, feet), target) is None:
+            return False
+        return not self.reaches_around(grid, boxes, feet, target)
+
+    def reaches_around(
+        self,
+        grid: NavGrid,
+        boxes: Sequence[tuple[int, int, int, int]],
+        feet: bool,
+        target: tuple[float, float],
+    ) -> bool:
+        """Há caminho até este ponto sem quebrar nada?
+
+        As peças contam como parede inteira: quem está encostado nelas as encobre e faz a grade parecer aberta.
+        """
+        pieces = self._piece_cells(grid, boxes, feet, margin=0)
+        pieces[grid.start[1], grid.start[0]] = False
+        solid = self._solid_walls(grid) | pieces
+        closed = replace(
+            grid,
+            walls=grid.walls | pieces,
+            blocked=grid.blocked | pieces,
+            blocked_solid=pieces | (grid.blocked if grid.blocked_solid is None else grid.blocked_solid),
+            loose=grid.walls & ~solid,
+            density=None if grid.density is None else np.where(pieces, 1.0, grid.density),
+        )
+        return self._layer_to(closed, target) is not None or self.plan_through(closed, target) is not None
+
+    def looks_solid(self, grid: NavGrid, box: tuple[int, int, int, int], feet: bool) -> bool:
+        """A maior parte da área desta peça ainda é parede na grade?"""
+        cells = self._piece_cells(grid, [box], feet, margin=0)
+        return not cells.any() or bool(grid.walls[cells].mean() >= 0.5)
+
+    def _piece_cells(
+        self, grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], feet: bool, margin: int = PIECE_MARGIN
+    ) -> np.ndarray:
+        """Células das peças. Na vertical sobra folga, para não restar uma linha de contorno; dos lados não, para
+        não abrir a parede em que a última peça encosta."""
+        cells = np.zeros(grid.blocked.shape, dtype=bool)
+        for box in boxes:
+            x1, y1, x2, y2 = self.piece_area(box, feet)
+            top = max(0, int((y1 - margin) * grid.rows / VIEW_H))
+            bottom = max(0, math.ceil((y2 + margin) * grid.rows / VIEW_H))
+            left, right = (max(0, round(x * grid.cols / VIEW_W)) for x in (x1, x2))
+            cells[top:bottom, left:right] = True
+        return cells
+
+    def piece_area(self, box: tuple[int, int, int, int], feet: bool) -> tuple[int, int, int, int]:
+        """Área da peça na altura da grade, que é a do tronco do personagem quando vem do modelo de chão."""
+        rise = self.FEET_BELOW if feet else 0
+        return box[0], box[1] - rise, box[2], box[3] - rise
+
+    def find_breach(
+        self,
+        grid: NavGrid,
+        boxes: Sequence[tuple[int, int, int, int]],
+        feet: bool,
+        memory: ExplorationMemory,
+        min_distance: float = 7.0,
+    ) -> tuple[float, float] | None:
+        """Área nunca vista que só se alcança quebrando estas peças, em posição relativa ao personagem.
+
+        None se elas não fecham nada: a maioria é enfeite encostado em uma parede.
+        """
+        if not boxes:
+            return None
+        # A camada mais permissiva: se há uma passagem, mesmo estreita, não é preciso quebrar nada
+        solid = self._solid_walls(grid).copy()
+        solid[grid.start[1], grid.start[0]] = False
+        reachable = self._reachable_from(solid, grid.start)
+        opened = self.without(grid, boxes, feet)
+        assert opened.blocked_solid is not None
+        ys, xs, dist = self._far_cells(grid, opened.blocked_solid, min_distance)
+        # O lugar da própria peça não conta: retirar um enfeite sempre libera o chão embaixo dele. Na borda da tela
+        # conta, porque o que vem depois ainda não está à vista. Quem chama confere de novo ao chegar perto.
+        pieces = cv2.dilate(self._piece_cells(grid, boxes, feet).astype(np.uint8), self._inflate_kernel) > 0
+        outside = ~pieces[ys, xs] | self._on_border(grid, xs, ys)
+        new = ~reachable[ys, xs] & outside & ~memory.was_seen(*self._beyond(grid, xs, ys))
+        if not new.any():
+            return None
+        xs, ys, dist = xs[new], ys[new], dist[new]
+        score = np.minimum(opened.openness[ys, xs], 3.0) + self._on_border(grid, xs, ys) - dist / grid.rows
+        best = int(np.argmax(score))
+        x, y = self.cell_offset(grid, int(xs[best]), int(ys[best]))
+        return float(x), float(y)
 
     @staticmethod
     def _solid_walls(grid: NavGrid) -> np.ndarray:
@@ -480,15 +732,18 @@ class VisualNavigator:
 
         hazard = np.zeros_like(grid.blocked) if grid.hazard is None else grid.hazard.copy()
         hazard[grid.start[1], grid.start[0]] = False
-        path = self._keep_crossing(grid, memory)
+        # Sem margem, uma falha da máscara abre buracos nos muros: só vale o que persiste por alguns frames
+        crossing = self._open_beyond_hazard(grid, hazard, grid.blocked)
+        # A passagem até as placas também pode ser uma porta estreita, que a margem fecha
+        narrow_crossing = self._open_beyond_hazard(grid, hazard, narrow)
+        path = self._keep_crossing(grid, memory, partial(self._choose_beyond, grid, narrow_crossing, memory, choose))
         if path is not None:
             return path
-        # Sem margem, uma falha da máscara abre buracos nos muros: só vale o que persiste por alguns frames
-        crossing = self._open_beyond_hazard(grid, hazard)
         for blocked in (wide | hazard, wide_loose | hazard, narrow | hazard):
             self._note_new_cells(grid, blocked, min_distance, memory)
         if hazard.any():
-            self._note_new_cells(grid, crossing, min_distance, memory, behind_hazard=True)
+            for blocked in (crossing, narrow_crossing):
+                self._note_new_cells(grid, blocked, min_distance, memory, behind_hazard=True)
         memory.rule_out_closed()
 
         returning = memory.trail.target is not None  # não muda de plano por algo visto em um só frame
@@ -504,7 +759,7 @@ class VisualNavigator:
                 return path
         return (
             self._hold_goal(grid, memory)
-            or self._plan_back(grid, crossing, memory, choose)
+            or self._plan_back(grid, (crossing, narrow_crossing), memory, choose)
             or choose(wide | hazard, memory)
             or choose(wide_loose | hazard, memory)
             or choose(narrow | hazard, memory)
@@ -521,9 +776,13 @@ class VisualNavigator:
         only_new: bool = False,
         confirmed: bool = False,
         steady: bool = False,
+        avoid: np.ndarray | None = None,
     ) -> NavPath | None:
         """Melhor destino entre as células alcançáveis, ou None. O inexplorado fica guardado em memory."""
         ys, xs, dist = self._far_cells(grid, blocked, min_distance)
+        if avoid is not None:
+            allowed = ~avoid[ys, xs]
+            ys, xs, dist = ys[allowed], xs[allowed], dist[allowed]
         visits = np.zeros(xs.shape, dtype=np.int32)
         if memory is not None:
             visits = memory.visits_at(*self._points_of_interest(grid, xs, ys, memory))
@@ -574,7 +833,7 @@ class VisualNavigator:
     def _plan_back(
         self,
         grid: NavGrid,
-        crossing: np.ndarray,
+        crossings: tuple[np.ndarray, np.ndarray],
         memory: ExplorationMemory,
         choose: Callable[..., NavPath | None],
     ) -> NavPath | None:
@@ -585,9 +844,23 @@ class VisualNavigator:
         route, behind_hazard = found
         trail = memory.trail
         if math.hypot(*route[-1]) <= trail.ARRIVAL_RADIUS:
-            path = choose(crossing, memory, only_new=True) if behind_hazard else None
+            path = None
+            if behind_hazard:
+                wide, narrow = crossings
+                path = self._choose_beyond(grid, wide, memory, choose) or self._choose_beyond(
+                    grid, narrow, memory, choose, confirmed=True
+                )
+                x, y = route[-1]
+                if path is None and math.hypot(x, y) > self.NODE_REACHED:
+                    # Vistos da borda da tela, os espinhos só aparecem de novo no mesmo ponto
+                    path = self.plan_to(grid, (0.5 + x / VIEW_W, 0.5 + y / VIEW_H))
+                    if path is not None and len(path.cells) > 1:
+                        return path
+                    path = None
             if path is not None:
                 trail.crossing = memory.goal
+                trail.crossing_from = memory.world_x, memory.world_y
+                trail.crossing_lost, trail.crossing_stepped = 0, False
                 return path
             trail.arrived_frames += 1
             if trail.arrived_frames > trail.MAX_ARRIVED_FRAMES:
@@ -595,6 +868,10 @@ class VisualNavigator:
             return None
 
         memory.goal = None
+        return self.follow_route(grid, route)
+
+    def follow_route(self, grid: NavGrid, route: Sequence[tuple[float, float]]) -> NavPath | None:
+        """Caminho até um ponto adiante desta rota do rastro, relativa ao personagem."""
         # Mira longe no rastro para não seguir cada curva dele, e perto se o ponto não tem caminho
         for ahead in (6, 3, 1):
             x, y = route[min(ahead, len(route) - 1)]
@@ -604,6 +881,18 @@ class VisualNavigator:
                 if path is not None and len(path.cells) > 1:
                     return path
         return None
+
+    @staticmethod
+    def _choose_beyond(
+        grid: NavGrid,
+        blocked: np.ndarray,
+        memory: ExplorationMemory,
+        choose: Callable[..., NavPath | None],
+        confirmed: bool = False,
+    ) -> NavPath | None:
+        """Área nova depois dos espinhos. Em cima deles só serve se a faixa de placas continua além da tela."""
+        path = choose(blocked, memory, only_new=True, confirmed=confirmed, avoid=grid.hazard)
+        return path or choose(blocked, memory, only_new=True, confirmed=confirmed)
 
     def _hold_goal(self, grid: NavGrid, memory: ExplorationMemory) -> NavPath | None:
         """Segue por alguns frames para a área nova que acabou de sumir, para não hesitar por uma falha."""
@@ -616,7 +905,12 @@ class VisualNavigator:
         path = self.plan_to(grid, (0.5 + x / VIEW_W, 0.5 + y / VIEW_H))
         return path if path is not None and len(path.cells) > 1 else None
 
-    def _keep_crossing(self, grid: NavGrid, memory: ExplorationMemory) -> NavPath | None:
+    def _keep_crossing(
+        self,
+        grid: NavGrid,
+        memory: ExplorationMemory,
+        extend: Callable[[], NavPath | None] = lambda: None,
+    ) -> NavPath | None:
         """Mantém a travessia já iniciada até não haver mais espinhos no caminho.
 
         Ao avançar, a área do outro lado passa a contar como visitada, e sem isto ele daria meia-volta
@@ -625,20 +919,68 @@ class VisualNavigator:
         crossing = memory.trail.crossing
         if crossing is None:
             return None
+        if grid.hazard is not None and math.dist(crossing, (memory.world_x, memory.world_y)) < self.CROSSING_STEP:
+            # Escolhido de longe, o destino pode cair na própria fileira. Parar ali é o pior lugar: segue adiante.
+            if grid.hazard[self._window(*grid.start, 2)].any():
+                path = extend()
+                if path is not None and not grid.hazard[path.goal[1], path.goal[0]]:
+                    assert memory.goal is not None
+                    memory.trail.crossing = memory.goal
+                    return path
+                start = memory.trail.crossing_from
+                length = math.dist(crossing, start) or 1.0
+                crossing = memory.trail.crossing = (
+                    crossing[0] + (crossing[0] - start[0]) / length * self.CROSSING_STEP,
+                    crossing[1] + (crossing[1] - start[1]) / length * self.CROSSING_STEP,
+                )
+        around = None if grid.hazard is None else grid.hazard[self._window(*grid.start, 1)]
+        if around is not None and around.sum() > around.size / 2:
+            memory.trail.crossing_stepped = True
         target = 0.5 + (crossing[0] - memory.world_x) / VIEW_W, 0.5 + (crossing[1] - memory.world_y) / VIEW_H
         path = self.plan_to(grid, target)
-        if path is None or grid.hazard is None or not any(grid.hazard[y, x] for x, y in path.cells):
+        if path is None:
+            # Os espinhos subindo ou um efeito na tela fecham o caminho por alguns frames
+            memory.trail.crossing_lost += 1
+            if memory.trail.crossing_lost > self.MAX_CROSSING_LOST:
+                memory.trail.crossing = None
+            return None
+        memory.trail.crossing_lost = 0
+        if grid.hazard is None or not any(grid.hazard[y, x] for x, y in path.cells):
             memory.trail.crossing = None
+            if memory.trail.crossing_stepped:
+                # Chegou ao outro lado: o que está livre a partir daqui já não fica atrás de espinhos, e o ponto de
+                # retorno, que ficou para trás, o faria cruzar de volta
+                self.note_access(grid, memory, landed=True)
+                memory.trail.target = None
             return None
         memory.goal = crossing
         return path
 
-    def _open_beyond_hazard(self, grid: NavGrid, hazard: np.ndarray) -> np.ndarray:
+    def _open_beyond_hazard(self, grid: NavGrid, hazard: np.ndarray, blocked: np.ndarray) -> np.ndarray:
         """Células bloqueadas ao cruzar os espinhos. Inclui os cantos fechados, que só guardam loot."""
-        _, labels = cv2.connectedComponents((~(grid.blocked | hazard)).astype(np.uint8), connectivity=4)
+        _, labels = cv2.connectedComponents((~(blocked | hazard)).astype(np.uint8), connectivity=4)
         rows, cols = np.indices(labels.shape)
         useful = np.append(labels[self._on_border(grid, cols, rows)], labels[grid.start[1], grid.start[0]])
-        return (grid.blocked & ~hazard) | ((labels > 0) & ~np.isin(labels, useful))
+        return (blocked & ~hazard) | ((labels > 0) & ~np.isin(labels, useful))
+
+    def note_access(self, grid: NavGrid, memory: ExplorationMemory, landed: bool = False) -> None:
+        """Diz à memória o que está à vista mas só se alcança cruzando espinhos, para não contar como visitado.
+
+        landed indica que ele acabou de cruzá-los.
+        """
+        if grid.hazard is None or not (grid.hazard.any() or memory.has_spikes_ahead):
+            return
+        solid = self._solid_walls(grid).copy()
+        solid[grid.start[1], grid.start[0]] = False
+        # Com folga, para uma fresta entre a última placa e a parede não parecer uma passagem
+        spikes = cv2.dilate(grid.hazard.astype(np.uint8), self._inflate_kernel) > 0
+        spikes[grid.start[1], grid.start[0]] = False
+        free = self._reachable_from(solid | spikes, grid.start)
+        behind = self._reachable_from(solid & ~grid.hazard, grid.start) & ~free & ~spikes
+        rows, cols = np.indices(free.shape)
+        memory.note_access(
+            self.cell_offset(grid, cols[free], rows[free]), self.cell_offset(grid, cols[behind], rows[behind]), landed
+        )
 
     def _note_new_cells(
         self,
@@ -663,13 +1005,19 @@ class VisualNavigator:
         O raio que conta como visitado cobre quase toda a altura visível. Sem isto, um corredor que
         continua para baixo seria dado por explorado antes de alguém ver aonde ele leva.
         """
+        x, y = self.cell_offset(grid, xs, ys)
+        beyond_x, beyond_y = self._beyond(grid, xs, ys)
+        new = memory.visits_at(beyond_x, beyond_y) == 0
+        return np.where(new, beyond_x, x), np.where(new, beyond_y, y)
+
+    def _beyond(self, grid: NavGrid, xs: np.ndarray, ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Posição de cada célula relativa ao personagem. Na borda da tela, a do que vem depois dela."""
         x, y = (np.asarray(v, dtype=np.float64) for v in self.cell_offset(grid, xs, ys))
         first_row, last_row = self._playable_rows(grid)
         step = self.BEYOND_BORDER
         beyond_x = x + step * ((xs == grid.cols - 1).astype(int) - (xs == 0))
         beyond_y = y + step * ((ys == last_row).astype(int) - (ys == first_row))
-        new = memory.visits_at(beyond_x, beyond_y) == 0
-        return np.where(new, beyond_x, x), np.where(new, beyond_y, y)
+        return beyond_x, beyond_y
 
     def _far_cells(
         self, grid: NavGrid, blocked: np.ndarray, min_distance: float

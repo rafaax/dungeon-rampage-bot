@@ -91,7 +91,7 @@ def test_so_bloqueia_quem_vai_pisar_em_placa_perigosa() -> None:
     assert tracker.blocks(left, memory, now=5.5) is not None  # leitura velha: algo encobre a placa
     assert tracker.blocks(left, memory, now=5.2) is None
     assert tracker.blocks(left, memory, now=6.0) is None  # travessia já começou
-    assert tracker.blocks(left, memory, now=5.2 + SpikeTracker.CROSSING_SECONDS + 0.1) is not None
+    assert tracker.blocks(left, memory, now=7.3) is not None
 
     # Placa que alterna: recolhida há um tempo, pode subir a qualquer momento
     trap.down_since, trap.down_at = 10.0, 12.0

@@ -7,7 +7,7 @@ Bot externo baseado em visão computacional (OpenCV + YOLO) e Máquina de Estado
 ### Princípios Técnicos
 - **Sempre solo:** garantir que `PLAY WITH FRIENDS ONLY` esteja marcado antes de iniciar qualquer dungeon.
 - **Segurança em derrota:** na tela `KNOCKED OUT`, nunca usar bombas de revive (`USE`) nem gemas; sempre clicar em `EXIT TO TOWN`.
-- **Foco em concluir a dungeon (XP):** coletar loot não é obrigatório; por padrão (`collect_loot: false` em `config/settings.yaml`), o bot não deve desviar do caminho para pegar moedas, poções ou itens no chão — a prioridade é sobreviver, derrotar inimigos no caminho, acionar botões de chão (`floor_switch`) e avançar até o fim da fase.
+- **Foco em concluir a dungeon (XP):** coletar loot não é obrigatório; por padrão (`collect_loot: false` em `config/settings.yaml`), o bot não deve desviar do caminho para pegar moedas, poções ou itens no chão — a prioridade é sobreviver, derrotar inimigos no caminho, acionar o botão de chão (`floor_switch`) que estiver sozinho na sala e avançar até o fim da fase. Salas com dois botões exigem dois jogadores: o bot as ignora e segue o mapa.
 - **Kill switch obrigatório:** manter atalho global de parada imediata (padrão `F12`) sempre ativo no loop principal.
 - **Resolução fixa:** toda coordenada/ROI em `config/settings.yaml` deve ser relativa à janela do jogo em resolução fixa (padrão 1280x720) ou normalizada `[0.0, 1.0]`.
 
