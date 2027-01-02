@@ -1,17 +1,67 @@
 """Ir até a frente do portão final depois de vê-lo, com as posições da partida em que o bot foi embora."""
 
+import math
 from typing import Any
 
 import numpy as np
+import pytest
 
 from src.vision.detector import Detection
 from src.vision.exit_gate import ExitGate
 from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory
+from tests.gate_rooms import (
+    FAR_WAY, FRONT, GATE_WALK, NEAR_WAY, NO_WAY, NOSE, simulate_gate, through_gate,
+)
 from tests.scenes import make_frame
 
 
+def farthest_north(result: Any) -> float:
+    return min(y for _, y in result.path)
+
+
 # Caminho até a frente
+
+
+def test_portao_visto_por_tras_leva_a_entrada_e_nao_a_sala_do_norte(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Na partida, ele subiu para a sala do norte, em y = -2000, e morreu nela."""
+    result = simulate_gate(NEAR_WAY, monkeypatch, 30, walk=GATE_WALK, until=through_gate)
+    assert through_gate(result)
+    assert farthest_north(result) > -1700
+    assert result.seconds < 15
+
+
+def test_continua_indo_com_o_portao_fora_da_tela(monkeypatch: pytest.MonkeyPatch) -> None:
+    unseen = []
+
+    def each(world: Any, fsm: Any) -> None:
+        if not world.find_all(None, ExitGate.TEMPLATE, 0.8):
+            unseen.append(fsm.odometry.memory.attractor)
+
+    result = simulate_gate(FAR_WAY, monkeypatch, 60, walk=GATE_WALK, until=through_gate, each=each)
+    assert through_gate(result)
+    assert len(unseen) > 5 * 18 and None not in unseen
+
+
+def test_caminho_fechado_libera_as_outras_salas(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Procura primeiro ao lado do portão. Sem passagem ali, segue para a sala do norte e dá a volta."""
+    result = simulate_gate(FAR_WAY, monkeypatch, 60, walk=GATE_WALK, until=through_gate)
+    assert through_gate(result)
+    north = next(i for i, (_, y) in enumerate(result.path) if y < -1900)
+    assert max(y for _, y in result.path[:north]) > -1050  # antes, olhou a parte de baixo da sala ao lado
+
+
+def test_sem_nenhum_caminho_nao_fica_preso(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = simulate_gate(NO_WAY, monkeypatch, 60, walk=GATE_WALK, until=lambda world: world.x > 3300)
+    assert result.x > 3300
+
+
+def test_distancia_de_tras_conta_a_volta_pelo_muro() -> None:
+    memory = ExplorationMemory()
+    memory.attractor, memory.attractor_wall = FRONT, (NOSE[0] - 250, NOSE[0] + 250, NOSE[1])
+    behind, beside = memory.remaining(NOSE[0], NOSE[1] - 100), memory.remaining(NOSE[0] - 400, NOSE[1] + 100)
+    assert math.dist((NOSE[0], NOSE[1] - 100), FRONT) < 320 < beside < behind
+    assert memory.remaining(FRONT[0], FRONT[1] + 200) == pytest.approx(200)
 
 
 def test_laco_no_rastro_nao_o_faz_ir_e_voltar() -> None:

@@ -304,6 +304,7 @@ class MicroFSM:
         memory = self.odometry.memory
         self.spikes.update(frame, memory, now)
         self.exit_gate.update(frame, memory, [d for d in detections if d.label == "enemy"])
+        self._aim_at_gate(now)
         self.fire.update(frame, memory)
         mask, grid = self._build_grid(frame, detections)
         rays = self.navigator.scan(mask)
@@ -576,7 +577,7 @@ class MicroFSM:
         Uma barreira à vista vem antes de voltar a um ponto distante. Com área nova alcançável, só a guarda.
         """
         memory = self.odometry.memory
-        busy = memory.goal is not None
+        busy = memory.goal is not None or memory.lead_cost < math.inf
         if now < self._ignore_barriers_until:
             return False
         self._breach_searches += 1
@@ -592,7 +593,7 @@ class MicroFSM:
         goal = memory.world_x + goal[0], memory.world_y + goal[1]
         if self._pending_near(goal) is None:
             self._pending_barriers.append(PendingBarrier(goal, memory.trail.here))
-        if busy:
+        if busy and not self._beats_lead(goal, math.dist(goal, (memory.world_x, memory.world_y))):
             return False
         self._breach = Breach(goal, progress_at=now, last_at=now)
         logger.info("Caminho fechado por obstáculos quebráveis. Indo abrir passagem.")
@@ -652,7 +653,10 @@ class MicroFSM:
         memory = self.odometry.memory
         trail = memory.trail
         free_target = trail.target is not None and not trail.target[1]
-        if memory.goal is not None or free_target or trail.crossing is not None or now < self._ignore_barriers_until:
+        if trail.crossing is not None or now < self._ignore_barriers_until:
+            return False, None
+        busy = memory.goal is not None or free_target
+        if busy and memory.attractor is None:
             return False, None
         self._pending_barriers = [
             p for p in self._pending_barriers  # se ele já andou por lá, entrou por outro caminho
@@ -665,6 +669,8 @@ class MicroFSM:
                 self._pending_barriers.remove(pending)
                 continue
             route, remaining = found
+            if busy and not self._beats_lead(pending.goal, remaining):
+                continue
             if resumed or pending.progress_at == 0.0:
                 if remaining > trail.ARRIVAL_RADIUS:
                     logger.info("Voltando %.0f px até uma barreira que ficou fechada.", remaining)
@@ -686,6 +692,11 @@ class MicroFSM:
                 return path is not None, path
             self._count_try(pending)
         return False, None
+
+    def _beats_lead(self, goal: tuple[float, float], walk: float) -> bool:
+        """Com o portão já visto: abrir esta barreira aproxima mais dele que a área nova livre em vista?"""
+        memory = self.odometry.memory
+        return memory.attractor is not None and memory.cost_through(walk, *goal) < memory.lead_cost
 
     def _count_try(self, pending: PendingBarrier) -> None:
         pending.tries += 1
@@ -949,6 +960,15 @@ class MicroFSM:
         self.controller.set_movement(0.0, 0.0)
         return True
 
+    def _aim_at_gate(self, now: float) -> None:
+        """Faz a exploração preferir o que aproxima da frente do portão, se ele já foi visto."""
+        memory, front = self.odometry.memory, self.exit_gate.front()
+        if front is not None and memory.attractor is None and now >= self._forget_exit_until:
+            distance = math.dist(front, (memory.world_x, memory.world_y))
+            logger.info("Portão de saída visto. A frente dele está a %.0f px em linha reta.", distance)
+        memory.attractor = front if now >= self._forget_exit_until else None
+        memory.attractor_wall = self.exit_gate.wall()
+
     def _go_to_exit(
         self,
         shift: CameraShift | None,
@@ -961,10 +981,7 @@ class MicroFSM:
         memory, gate = self.odometry.memory, self.exit_gate
         offset, front = gate.offset(memory), gate.front()
         if offset is None or front is None:
-            memory.attractor = None
             return False
-        # Longe ou atrás do muro, o portão só orienta a exploração
-        memory.attractor = front if now >= self._forget_exit_until else None
         if now < self._ignore_exit_until:
             return False
 

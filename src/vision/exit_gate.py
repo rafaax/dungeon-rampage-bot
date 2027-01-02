@@ -26,6 +26,7 @@ class ExitGate:
     ARRIVAL_RADIUS = 45
     FRONT_BELOW = 210  # do nariz ao chão à frente da grade, por onde se chega
     MIN_BELOW = 60  # menos que isto abaixo do nariz, o personagem está ao lado ou atrás do muro do portão
+    WALL_HALF = 250  # meia largura do muro em que ele fica, que é preciso contornar quando se vem de trás
     COVER_MARGIN = 40  # um inimigo tão perto do nariz pode estar encobrindo a caveira
     MAX_MISSES = 5  # buscas sem vê-lo onde deveria estar: mudou de andar ou a posição se perdeu
 
@@ -60,6 +61,13 @@ class ExitGate:
         return any(
             d.x1 - margin <= x <= d.x2 + margin and d.y1 - margin <= y <= d.y2 + margin for d in detections
         )
+
+    def wall(self) -> tuple[float, float, float] | None:
+        """Muro do portão no mapa: x inicial, x final e y, ou None se o portão não foi visto."""
+        if self._position is None:
+            return None
+        x, y = self._position
+        return x - self.WALL_HALF, x + self.WALL_HALF, y
 
     def offset(self, memory: ExplorationMemory) -> tuple[float, float] | None:
         """Posição do vão relativa ao personagem, na unidade do espaço global, ou None se não foi visto."""
