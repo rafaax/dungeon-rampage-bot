@@ -333,7 +333,7 @@ class MicroFSM:
         if classes is not None:
             self.spikes.complete_rows(classes, memory)
         plates = self.spikes.boxes(frame, memory)
-        solids = self.switches.solid_boxes(memory)
+        solids = self.switches.solid_boxes(memory) + self.spikes.solid_boxes(frame, memory)
         if classes is not None:
             return self.navigator.grid_for(frame, detections, passages, plates, classes, solids=solids)
         passages = passages + self.spikes.boxes(frame, memory, spikes=True)
@@ -850,7 +850,7 @@ class MicroFSM:
         memory = self.odometry.memory
         wants_to_move = direction != (0.0, 0.0)
         if wants_to_move:
-            direction = self.switches.keep_out(direction, memory)
+            direction = self.spikes.keep_off(self.switches.keep_out(direction, memory), memory)
         if not self.spikes.on_plate(memory, margin=self._plate_heading is not None):
             if self._plate_heading is not None:
                 self.spikes.finish_crossing()

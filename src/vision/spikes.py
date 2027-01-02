@@ -6,6 +6,7 @@ Aqui a placa conta como chão, e quem impede o passo com os espinhos para cima �
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import logging
 import math
 from typing import Protocol
 
@@ -13,6 +14,8 @@ import numpy as np
 
 from src.vision.floor import SPIKES, STRIP_BOTTOM, STRIP_TOP
 from src.vision.odometry import VIEW_H, VIEW_W, ExplorationMemory
+
+logger = logging.getLogger(__name__)
 
 Box = tuple[int, int, int, int]  # x1, y1, x2, y2 em pixels do frame
 Point = tuple[float, float]
@@ -36,6 +39,8 @@ class SpikeTrap:
     up_at: float = -math.inf  # última vez em que foi vista com os espinhos para cima
     saw_it_lower: bool = False  # a sequência atual começou com os espinhos descendo à vista
     down_length: float | None = None  # quanto durou o período abaixado, quando visto do começo ao fim
+    up_since: float = -math.inf  # início da sequência atual de leituras com os espinhos para cima
+    fixed: bool = False  # levantada por bem mais tempo que um ciclo: não recolhe, e vale como parede
     misses: int = 0
     deduced: bool = False  # só o modelo de chão a vê, encostada em outra que o template reconhece
 
@@ -78,6 +83,9 @@ class SpikeTracker:
     CROSSING_SLACK = 0.5
     MAX_CROSSING = 600  # até onde procurar o fim das placas
     MIN_REFUGE = 24  # vão entre duas fileiras, já sem as margens, em que dá para parar e esperar
+    # Levantada por este tempo sem interrupção, a placa não recolhe. O ciclo mais longo medido tem 6 s.
+    FIXED_SECONDS, MAX_READING_GAP = 8.0, 1.0
+    FIXED_STOP = 16  # distância dos pés em que ele não avança mais contra uma placa dessas
     THREAT_RADIUS = 130  # um inimigo a esta distância do percurso pode prendê-lo em cima das placas
     SEARCH_INTERVAL_FRAMES = 5
     SAME_TRAP_RADIUS = 20
@@ -146,14 +154,23 @@ class SpikeTracker:
                     if trap.saw_it_lower and now - trap.down_at <= self.DOWN_VALID_SECONDS:
                         # Uma leitura que falhou no meio faz o período parecer menor, nunca maior
                         trap.down_length = max(trap.down_length or 0.0, trap.down_at - trap.down_since)
+                    if now - trap.up_at > self.MAX_READING_GAP or trap.down_at > -math.inf:
+                        trap.up_since = now
                     trap.up_at = now
                     trap.down_at = -math.inf
+                since = min(trap.up_since for trap in group)
+                fixed = now - since >= self.FIXED_SECONDS and not any(trap.ever_down for trap in group)
+                if fixed and not all(trap.fixed for trap in group):
+                    logger.info("Espinhos que não recolhem. Contornando as placas.")
+                for trap in group:
+                    trap.fixed = trap.fixed or fixed
             elif read & down_now:
                 for trap in group:
                     if now - trap.down_at > self.DOWN_VALID_SECONDS:
                         trap.down_since = now
                         trap.saw_it_lower = now - trap.up_at <= self.LOWERING_SECONDS
                     trap.down_at = now
+                    trap.fixed = False
 
     def groups(self) -> list[list[SpikeTrap]]:
         """Placas separadas em grupos de encostadas."""
@@ -208,18 +225,28 @@ class SpikeTracker:
 
     def _active(self) -> list[SpikeTrap]:
         """Placas que valem como armadilha, sem as de um cercado."""
-        return [trap for trap in self.traps if not self._sealed(trap.x, trap.y)]
+        return [trap for trap in self.traps if not trap.fixed and not self._sealed(trap.x, trap.y)]
 
     def _forget_missing(self) -> None:
         self.traps = [trap for trap in self.traps if trap.misses < self.MAX_MISSES]
 
     def boxes(self, frame: np.ndarray, memory: ExplorationMemory, spikes: bool = False) -> list[Box]:
         """Área de cada placa neste frame. Com spikes, inclui a altura que os espinhos ocupam na tela."""
+        return self._boxes_of(self._active(), frame, memory, spikes)
+
+    def solid_boxes(self, frame: np.ndarray, memory: ExplorationMemory) -> list[Box]:
+        """Área das placas que nunca recolhem, para a grade tratar como parede. A que ele está pisando não conta."""
+        x, y = memory.world_x, memory.world_y + self.FEET_Y
+        return self._boxes_of([t for t in self.traps if t.fixed and not self._is_on(t, x, y)], frame, memory)
+
+    def _boxes_of(
+        self, traps: list[SpikeTrap], frame: np.ndarray, memory: ExplorationMemory, spikes: bool = False
+    ) -> list[Box]:
         h, w = frame.shape[:2]
         scale_x, scale_y = w / VIEW_W, h / VIEW_H
         above = self.HALF_H + (2 * self.UP_OFFSET if spikes else 0)
         found = []
-        for trap in self._active():
+        for trap in traps:
             x, y = VIEW_W / 2 + trap.x - memory.world_x, VIEW_H / 2 + trap.y - memory.world_y
             if -self.HALF_W < x < VIEW_W + self.HALF_W and -self.HALF_H < y < VIEW_H + self.HALF_H:
                 found.append((
@@ -227,6 +254,20 @@ class SpikeTracker:
                     int(min(VIEW_W, x + self.HALF_W) * scale_x), int(min(VIEW_H, y + self.HALF_H) * scale_y),
                 ))
         return found
+
+    def keep_off(self, direction: tuple[float, float], memory: ExplorationMemory) -> tuple[float, float]:
+        """A direção sem a parte que pisaria em uma placa que nunca recolhe: (0, 0) se ela vai direto para cima."""
+        x, y = memory.world_x, memory.world_y + self.FEET_Y
+        fixed = [trap for trap in self.traps if trap.fixed and not self._is_on(trap, x, y)]
+        if not fixed:
+            return direction
+        for dx, dy in (direction, (direction[0], 0.0), (0.0, direction[1])):
+            norm = math.hypot(dx, dy)
+            if norm and not any(
+                self._is_on(trap, x + dx / norm * self.FIXED_STOP, y + dy / norm * self.FIXED_STOP) for trap in fixed
+            ):
+                return dx, dy
+        return 0.0, 0.0
 
     def blocks(
         self,
