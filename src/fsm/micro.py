@@ -70,6 +70,8 @@ INTERRUPTED_SECONDS = 2.5
 EXPLORE_STALL_SECONDS = 8.0
 # Espera máxima pelos espinhos de uma placa antes de desistir do que está do outro lado
 SPIKE_WAIT_SECONDS = 12.0
+# Por quanto tempo um inimigo perto das placas adia a travessia. Um que não sai do lugar não pode fechar o caminho.
+THREAT_WAIT_SECONDS = 6.0
 # Tempo voltando pelo rastro sem chegar mais perto antes de desistir daquele ponto
 BACKTRACK_STALL_SECONDS = 8.0
 BACKTRACK_MIN_PROGRESS = 30.0
@@ -218,6 +220,8 @@ class MicroFSM:
         self._combat_stuck_since: float | None = None
         self._spike_wait_since: float | None = None
         self._spike_wait_last_at: float = 0.0
+        self._plate_heading: tuple[float, float] | None = None  # rumo com que entrou nas placas em que está
+        self._threats: list[tuple[float, float]] = []  # inimigos do frame, relativos ao personagem
         self._enemy_seen_frames: int = 0
         self._wall_slide_sign: float = 1.0
         self._explore_idx: int = 0
@@ -240,6 +244,7 @@ class MicroFSM:
         self._unstuck_back_dir: tuple[float, float] = (-1.0, 0.0)
         self._unstuck_alt_dir: tuple[float, float] = (0.0, -1.0)
         self._floor_seen: bool = False  # a grade do frame atual veio do modelo de chão
+        self._grid: NavGrid | None = None
         self._path: NavPath | None = None  # caminho A* seguido no frame atual
         self._route: np.ndarray | None = None  # o do frame anterior, em pontos do mapa
 
@@ -280,10 +285,14 @@ class MicroFSM:
         if self._route is not None:
             self.navigator.mark_route(grid, self._route - (memory.world_x, memory.world_y))
 
+        self.navigator.note_access(grid, memory)
         enemies = self._within_reach(enemies, grid, (w, frame.shape[0]), now)
         if enemies:
             self._enemy_seen_at = now
 
+        scale = VIEW_W / w
+        self._threats = [(e.center[0] * scale - VIEW_W / 2, e.center[1] * scale - VIEW_H / 2) for e in enemies]
+        self._grid = grid
         self._path = None
         self._act(frame, hud, shift, enemies, loots, rays, grid, now)
         self._route = None
@@ -324,7 +333,7 @@ class MicroFSM:
         if classes is not None:
             self.spikes.complete_rows(classes, memory)
         plates = self.spikes.boxes(frame, memory)
-        solids = self.switches.solid_boxes(memory)
+        solids = self.switches.solid_boxes(memory) + self.spikes.solid_boxes(frame, memory)
         if classes is not None:
             return self.navigator.grid_for(frame, detections, passages, plates, classes, solids=solids)
         passages = passages + self.spikes.boxes(frame, memory, spikes=True)
@@ -839,12 +848,32 @@ class MicroFSM:
     def _walk(self, direction: tuple[float, float], now: float) -> bool:
         """Anda na direção dada, mas para e espera antes de uma placa com os espinhos para cima."""
         memory = self.odometry.memory
-        if direction != (0.0, 0.0):
-            direction = self.switches.keep_out(direction, memory)
-            if direction == (0.0, 0.0):
-                self.controller.set_movement(0.0, 0.0)
-                return True  # como diante de uma parede: sem sair do lugar, conta como travado
-        distance = self.spikes.blocks(direction, memory, now)
+        wants_to_move = direction != (0.0, 0.0)
+        if wants_to_move:
+            direction = self.spikes.keep_off(self.switches.keep_out(direction, memory), memory)
+        if not self.spikes.on_plate(memory, margin=self._plate_heading is not None):
+            if self._plate_heading is not None:
+                self.spikes.finish_crossing()
+            self._plate_heading = None
+        elif self._plate_heading is None:
+            if direction != (0.0, 0.0):
+                self._plate_heading = direction
+                logger.info("Atravessando os espinhos.")
+        elif self.state != MicroState.UNSTUCK:
+            # Parar, lutar ou dar meia-volta em cima delas é o pior: termina de sair pelo lado para onde ia
+            x, y = self._plate_heading
+            if direction == (0.0, 0.0) or direction[0] * x + direction[1] * y < -1e-6:
+                direction = self._plate_heading
+        if wants_to_move and direction == (0.0, 0.0):
+            self.controller.set_movement(0.0, 0.0)
+            return True  # como diante de uma parede: sem sair do lugar, conta como travado
+        route = []
+        if self._path is not None and self._grid is not None:
+            route = [self.navigator.cell_offset(self._grid, *cell) for cell in self._path.cells[1:]]
+        waiting = self._spike_wait_since is not None and now - self._spike_wait_last_at <= 1.0
+        patient = not waiting or now - (self._spike_wait_since or now) < THREAT_WAIT_SECONDS
+        threats = self._threats if patient else []
+        distance = self.spikes.blocks(direction, memory, now, route, threats)
         if distance is None:
             return self.controller.set_movement(*direction)
 
@@ -857,6 +886,8 @@ class MicroFSM:
         # Perto demais, o próprio corpo encobre a placa e o estado dela nunca seria lido
         if self.spikes.too_close(distance, direction) and self.spikes.blocks(back, memory, now) is None:
             self.controller.set_movement(*back)
+        elif self.spikes.too_far(distance, direction):
+            self.controller.set_movement(*direction)
         else:
             self.controller.set_movement(0.0, 0.0)
         return False

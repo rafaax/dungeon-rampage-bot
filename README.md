@@ -19,7 +19,8 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `floor.py` e `floor_segmenter.py`: modelo que reconhece o chão andável. Sem ele, o `navigator.py` usa os contornos do cenário.
   - `odometry.py`: posição do personagem no mapa pelo deslocamento da câmera e memória das áreas visitadas na fase.
   - `passages.py`: reconhecimento de pontes de madeira, arcos e portões da coroa, que a máscara de obstáculos confundiria com parede.
-  - `spikes.py`: armadilhas de espinhos, atravessadas só com os espinhos recolhidos.
+  - `spikes.py`: armadilhas de espinhos, atravessadas só com os espinhos recolhidos e com tempo de chegar ao outro
+    lado. As que nunca recolhem valem como parede.
   - `switches.py`: botões de chão. Pisa no que está sozinho na sala e ignora o par, que exige dois jogadores.
   - `barriers.py`: obstáculos quebráveis, como caixotes. Sem área nova alcançável, o bot golpeia os que fecham o caminho.
   - `decoys.py`: descarta enfeites que o detector confunde com inimigos, como pilhas de caveiras.

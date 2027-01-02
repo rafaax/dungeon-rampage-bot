@@ -23,6 +23,7 @@ class Frontier:
     streak: int = 1  # frames seguidos à vista até agora
     misses: int = 0  # frames em que estava na tela, mas sem acesso
     free_at: int = -1  # última vez em que foi vista com acesso sem espinhos
+    retries: int = 0  # vezes em que voltou a valer depois de descartada
 
 
 class Trail:
@@ -39,8 +40,8 @@ class Trail:
     # dragão ou um inimigo cobriu por instantes.
     MIN_MISSES, MISSES_PER_SIGHTING = 8, 0.25
     RECENT_FRAMES = 100  # além disso, pode ser vista de outra sala, onde não ter acesso é normal
-    # Quanto vale andar para não cruzar espinhos: até esta distância, prefere outra área
-    HAZARD_DETOUR = 600.0
+    # Vezes em que a área atrás de espinhos, que pode ser a única saída, volta a valer depois de descartada
+    MAX_RETRIES = 2
 
     def __init__(self) -> None:
         self.reset()
@@ -51,12 +52,14 @@ class Trail:
         self._current = -1
         self._frame = 0
         self.frontiers: dict[Tile, Frontier] = {}
+        self._shelved: dict[Tile, Frontier] = {}  # atrás de espinhos e descartadas sem ele ter ido lá
         # Para onde está voltando: ponto do rastro e se a área nova de lá fica atrás de espinhos
         self.target: tuple[int, bool] | None = None
         self.arrived_frames = 0  # frames no ponto de retorno sem achar a área nova
         self.remaining = 0.0  # quanto falta andar até ele
         self.crossing: Point | None = None  # destino além dos espinhos, enquanto os atravessa
         self.crossing_from: Point = (0.0, 0.0)  # de onde saiu para atravessar
+        self.crossing_stepped = False  # já pisou nas placas nesta travessia
         self.crossing_lost = 0  # frames seguidos sem caminho até ele
 
     def walk_to(self, x: float, y: float) -> None:
@@ -74,8 +77,12 @@ class Trail:
             self._links[nearest].add(self._current)
         self._current = nearest
 
-    def note_frontiers(self, tiles: set[Tile], behind_hazard: bool) -> None:
-        """Anota os blocos inexplorados que estão alcançáveis agora."""
+    def note_frontiers(self, tiles: set[Tile], behind_hazard: bool, tile_size: float = 0.0) -> None:
+        """Anota os blocos inexplorados que estão alcançáveis agora.
+
+        Para os atrás de espinhos, com tile_size, guarda o ponto mais perto deles: de longe, eles podem estar fora da
+        tela, e é ali que se espera.
+        """
         for tile in tiles:
             known = self.frontiers.get(tile)
             if known is None:
@@ -95,6 +102,10 @@ class Trail:
             lost_access = behind_hazard and self._frame - known.free_at > self.MAX_SIGHTING_GAP
             if known.behind_hazard != behind_hazard and (lost_access or not behind_hazard):
                 known.node, known.behind_hazard = self._current, behind_hazard
+            elif known.behind_hazard and behind_hazard and tile_size:
+                center = (tile[0] + 0.5) * tile_size, (tile[1] + 0.5) * tile_size
+                if math.dist(self.nodes[self._current], center) < math.dist(self.nodes[known.node], center):
+                    known.node = self._current
 
     def find_closed(self, on_screen: set[Tile]) -> list[Tile]:
         """Retira e devolve os blocos na tela que se mostraram inalcançáveis."""
@@ -109,8 +120,24 @@ class Trail:
             frontier.misses += 1
             if frontier.misses >= max(self.MIN_MISSES, frontier.sightings * self.MISSES_PER_SIGHTING):
                 closed.append(tile)
-                del self.frontiers[tile]
+                self.drop(tile)
         return closed
+
+    def drop(self, tile: Tile) -> None:
+        """Descarta um bloco. Atrás de espinhos, guarda-o para quando não houver mais nada a explorar."""
+        confirmed = self.is_confirmed(tile)
+        frontier = self.frontiers.pop(tile)
+        if frontier.behind_hazard and confirmed and frontier.retries < self.MAX_RETRIES:
+            self._shelved[tile] = frontier
+
+    def take_shelved(self) -> list[Tile]:
+        """Devolve aos blocos inexplorados os que estavam guardados."""
+        shelved, self._shelved = self._shelved, {}
+        for tile, frontier in shelved.items():
+            frontier.misses = 0
+            frontier.retries += 1
+            self.frontiers[tile] = frontier
+        return list(shelved)
 
     def is_steady(self, tile: Tile) -> bool:
         """Está à vista sem falhas nos últimos frames? Basta para largar o que se estava fazendo."""
@@ -128,14 +155,14 @@ class Trail:
         """
         dropped = [tile for tile, frontier in self.frontiers.items() if (frontier.node, frontier.behind_hazard) == self.target]
         for tile in dropped:
-            del self.frontiers[tile]
+            self.drop(tile)
         self.target = self.crossing = None
         return dropped
 
     def route_back(self, attractor: Point | None = None, tile_size: float = 0.0) -> tuple[list[Point], bool] | None:
         """Pontos do rastro até a área inexplorada mais próxima e se ela fica atrás de espinhos.
 
-        Com attractor, a distância da área até ele também pesa na escolha.
+        Cruzar espinhos fica para quando não há outra área. Com attractor, a distância até ele também pesa.
         """
         # Um mesmo ponto pode ter área nova livre e atrás de espinhos: são alvos distintos
         goals = {(f.node, f.behind_hazard) for tile, f in self.frontiers.items() if self.is_confirmed(tile)}
@@ -156,7 +183,7 @@ class Trail:
                         for (col, row), f in self.frontiers.items()
                         if (f.node, f.behind_hazard) == goal
                     )
-            self.target = min(goals, key=lambda goal: distance[goal[0]] + self.HAZARD_DETOUR * goal[1] + extra[goal])
+            self.target = min(goals, key=lambda goal: (goal[1], distance[goal[0]] + extra[goal]))
             self.arrived_frames = 0
         node, behind_hazard = self.target
         self.remaining = distance[node]
