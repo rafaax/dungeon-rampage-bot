@@ -33,6 +33,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
 - `src/fsm/`:
   - `macro.py`: fluxo fora de combate (cidade, seleção de dungeon, voltar fase em caso de mortes consecutivas, avançar fase após farm).
   - `micro.py`: fluxo em combate (atacar com `J`/`K`/`L`, recuar/curar com `1`/`2`, coletar loot, ignorar itens que não somem ao toque, explorar e contornar obstáculos).
+  - `demolition.py`: barris explosivos, de caveira em chamas. Se um deles pode abrir o caminho, o bot golpeia, recua, espera a explosão e passa.
   - `session.py`: limite de partidas ou de tempo da sessão.
 - `src/input/`: comandos de teclado e mouse, com proteção de *kill switch* (`F12`).
   - `focused.py` e `mouse.py`: pelo teclado (`pydirectinput`) e pelo mouse do Windows (`SendInput`), com o jogo em foco.
