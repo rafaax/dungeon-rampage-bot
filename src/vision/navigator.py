@@ -9,6 +9,7 @@ import numpy as np
 from src.vision.detector import Detection
 from src.vision.floor import FLOOR, SPIKES
 from src.vision.odometry import VIEW_H, VIEW_W, ExplorationMemory
+from src.vision.trail import Trail
 from src.vision.wall_memory import WallMemory
 
 # 8 direções unitárias (N, NE, L, SE, S, SO, O, NO)
@@ -872,6 +873,9 @@ class VisualNavigator:
 
     def follow_route(self, grid: NavGrid, route: Sequence[tuple[float, float]]) -> NavPath | None:
         """Caminho até um ponto adiante desta rota do rastro, relativa ao personagem."""
+        # O rastro pode dar uma volta e passar de novo por onde ele está. Sem cortá-la, ele iria e voltaria no lugar.
+        here = [i for i, point in enumerate(route) if math.hypot(*point) <= Trail.MERGE_RADIUS]
+        route = route[here[-1] :] if here else route
         # Mira longe no rastro para não seguir cada curva dele, e perto se o ponto não tem caminho
         for ahead in (6, 3, 1):
             x, y = route[min(ahead, len(route) - 1)]
