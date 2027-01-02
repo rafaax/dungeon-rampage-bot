@@ -36,8 +36,11 @@ class BarrierKind:
 # Um barril, a peça mais parecida, não passa.
 CRATE = BarrierKind("crate", 0.55, 20, 24)
 # O template é só o miolo, porque o chão aparece nos cantos. Nas mesmas imagens e nas partidas gravadas, tudo que
-# passou de 0.60 era barril. O barril com uma caveira em chamas, que parece explosivo, deve ficar fora: chega a 0.45.
+# passou de 0.60 era barril. O explosivo, que tem uma caveira em chamas, fica fora: chega a 0.45.
 BARREL = BarrierKind("barrel", 0.60, 20, 24)
+# O emblema da caveira em chamas. Nas partidas gravadas, todos passam de 0.65, e nada mais passa de 0.50. Não entra nas
+# peças comuns: golpeado, explode, e quem cuida dele é o Demolition.
+EXPLOSIVE = BarrierKind("explosive_barrel", 0.62, 20, 24)
 
 
 @dataclass(frozen=True)
@@ -69,8 +72,9 @@ class BarrierTracker:
     # Faixa da tela sem a HUD, onde um item no inventário pode parecer uma peça
     TOP, BOTTOM = 80, 640
 
-    def __init__(self, finder: TemplateFinder | None) -> None:
+    def __init__(self, finder: TemplateFinder | None, kinds: tuple[BarrierKind, ...] | None = None) -> None:
         self._finder = finder
+        self._kinds = self.KINDS if kinds is None else kinds
         self.reset()
 
     def reset(self) -> None:
@@ -91,9 +95,9 @@ class BarrierTracker:
         else:
             self.pieces = [
                 piece for piece in self.pieces
-                if not self._is_on_screen(piece, memory) or still_there(piece.box(memory))
+                if not self.is_on_screen(piece, memory) or still_there(piece.box(memory))
             ]
-        for kind in self.KINDS:
+        for kind in self._kinds:
             for x, y, _ in self._finder.find_all(frame, kind.template, kind.threshold - self.COARSE_MARGIN):
                 if not self.TOP < y < self.BOTTOM or not self._matches(frame, kind, (x, y), self.REFINE_RADIUS):
                     continue
@@ -104,11 +108,19 @@ class BarrierTracker:
                 ]
                 self.pieces.append(found)
 
+    def is_visible(self, frame: np.ndarray, piece: Piece, memory: ExplorationMemory) -> bool:
+        """Confere uma peça só, perto de onde ela deveria estar. Custa bem menos que a busca."""
+        x, y = VIEW_W / 2 + piece.x - memory.world_x, VIEW_H / 2 + piece.y - memory.world_y
+        return self._finder is not None and self._matches(frame, piece.kind, (x, y), self.SAME_PIECE_RADIUS // 2)
+
+    def forget(self, piece: Piece) -> None:
+        self.pieces = [p for p in self.pieces if p is not piece and math.dist((p.x, p.y), (piece.x, piece.y)) > 1.0]
+
     def _should_be_visible(self, piece: Piece, memory: ExplorationMemory) -> bool:
         away = math.dist((piece.x, piece.y), (memory.world_x, memory.world_y))
-        return self._is_on_screen(piece, memory) and away > self.COVERED_RADIUS
+        return self.is_on_screen(piece, memory) and away > self.COVERED_RADIUS
 
-    def _is_on_screen(self, piece: Piece, memory: ExplorationMemory) -> bool:
+    def is_on_screen(self, piece: Piece, memory: ExplorationMemory) -> bool:
         x1, y1, x2, y2 = piece.box(memory)
         return x1 >= 0 and x2 <= VIEW_W and y1 >= self.TOP and y2 <= self.BOTTOM
 
