@@ -25,7 +25,9 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `barriers.py`: obstáculos quebráveis, como caixotes. Sem área nova alcançável, ou com inimigos só do outro lado, o bot golpeia os que fecham o caminho. A barreira que ele viu e não abriu fica guardada, e ele volta a ela antes de cruzar espinhos.
   - `decoys.py`: descarta enfeites que o detector confunde com inimigos, como pilhas de caveiras.
   - `fire.py`: lançadores de fogo e a faixa que o jato alcança.
-  - `exit_gate.py`: portão da caveira, a saída que conclui a fase depois do chefe.
+  - `exit_gate.py`: portão da caveira, a saída que conclui a fase depois do chefe. Depois de vê-lo, o bot procura o
+    caminho até a frente dele antes de entrar em outras salas, só persegue inimigos próximos ou que não o afastem dali
+    e, com a grade fechada, espera o chefe no lugar.
   - `trail.py`: rastro do caminho andado, para voltar até onde ficou área inexplorada.
   - `wall_memory.py`: memória das paredes escondidas pelo corpo do personagem, acompanhadas pelo deslocamento da câmera.
   - `overlay.py`: desenho das anotações de diagnóstico, usado pelo overlay e pelo gravador de travamentos.
