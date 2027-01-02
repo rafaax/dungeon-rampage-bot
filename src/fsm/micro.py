@@ -303,7 +303,7 @@ class MicroFSM:
 
         memory = self.odometry.memory
         self.spikes.update(frame, memory, now)
-        self.exit_gate.update(frame, memory)
+        self.exit_gate.update(frame, memory, [d for d in detections if d.label == "enemy"])
         self.fire.update(frame, memory)
         mask, grid = self._build_grid(frame, detections)
         rays = self.navigator.scan(mask)
