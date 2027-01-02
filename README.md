@@ -18,7 +18,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `navigator.py`: grade 2D de obstáculos e caminho A* local até o alvo ou a saída, com 8 raios como reserva.
   - `floor.py` e `floor_segmenter.py`: modelo que reconhece o chão andável. Sem ele, o `navigator.py` usa os contornos do cenário.
   - `odometry.py`: posição do personagem no mapa pelo deslocamento da câmera e memória das áreas visitadas na fase.
-  - `passages.py`: reconhecimento de pontes de madeira, arcos e portões da coroa, que a máscara de obstáculos confundiria com parede.
+  - `passages.py`: reconhecimento de pontes de madeira, arcos e portões da coroa, que a máscara de obstáculos confundiria com parede. O arco cinza só conta como passagem com a grade dele aberta.
   - `spikes.py`: armadilhas de espinhos, atravessadas só com os espinhos recolhidos e com tempo de chegar ao outro
     lado. As que nunca recolhem valem como parede.
   - `switches.py`: botões de chão. Pisa no que está sozinho na sala e ignora o par, que exige dois jogadores.
