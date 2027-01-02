@@ -122,6 +122,25 @@ def test_terceira_partida_cruza_a_fileira_que_ja_estava_abaixada(monkeypatch: py
     assert result.seconds < 4  # na partida, ele ainda esperou mais de 10 s a partir daqui
 
 
+@pytest.mark.parametrize(("up_seconds", "down_seconds"), [(0.0, 1000.0), (1.7, 1.3)])
+def test_sai_do_lugar_quando_algo_encobre_as_placas(
+    monkeypatch: pytest.MonkeyPatch, up_seconds: float, down_seconds: float
+) -> None:
+    """Do ponto de espera não se lê nada, mas um pouco mais longe sim."""
+    room = replace(
+        SINGLE_ROW, up_seconds=up_seconds, down_seconds=down_seconds,
+        hidden=lambda seconds, distance: seconds < 9 and distance < 125,
+    )
+    nearest: list[float] = []
+    result = simulate(
+        room, monkeypatch, 25, lambda world: world.y < -500,
+        each=lambda world, fsm: nearest.append(world.y) if fsm.state == MicroState.WAIT_SPIKES else None,
+    )
+    assert result.y < -500
+    assert max(nearest) - min(nearest) > 25  # recuou para ler
+    assert_safe(result)
+
+
 # Regras da travessia, sem simulação
 
 

@@ -120,6 +120,7 @@ class SpikeTracker:
         self._crossing_until = -math.inf
         self._released: list[SpikeTrap] = []
         self._released_at = -math.inf
+        self._blocking: SpikeTrap | None = None  # a placa que o fez esperar por último
         # Placas de um cercado que não abre jogando solo: são parede, e não algo que valha esperar
         self._sealed: Callable[[float, float], bool] = lambda x, y: False
 
@@ -308,8 +309,14 @@ class SpikeTracker:
                 reached = self._is_on(trap, x, y) if id(trap) in beside else self._touches(trap, x, y)
                 if reached and not self._is_released(trap, now):
                     if not self._can_cross(trap, now, (ux, uy), (feet_x, feet_y), route, threats):
+                        self._blocking = trap
                         return float(distance)
         return None
+
+    def blind_for(self, now: float) -> float:
+        """Há quanto tempo não se lê a placa que o faz esperar."""
+        trap = self._blocking
+        return 0.0 if trap is None else now - max(trap.down_at, trap.up_at)
 
     def is_clear(self, memory: ExplorationMemory) -> bool:
         """O personagem está fora de qualquer placa?"""
