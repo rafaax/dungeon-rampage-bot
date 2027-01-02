@@ -4,17 +4,19 @@ As salas vêm do modelo de chão passado nas imagens da partida. Ninguém viu po
 duas continuações são hipóteses. Não prova o comportamento no jogo.
 """
 
+import math
 from typing import Any
 
 import numpy as np
 import pytest
 
+from src.fsm.micro import MicroFSM
 from src.vision.detector import Detection
 from src.vision.exit_gate import ExitGate
 from src.vision.floor import EXIT_GATE
 from src.vision.odometry import VIEW_H, VIEW_W
 from tests import spike_rooms
-from tests.spike_rooms import Area, Result, Room, SpikeWorld
+from tests.spike_rooms import FPS, Area, Result, Room, SpikeWorld
 
 NOSE = (2325, -1285)  # nariz da caveira, na mediana das 18 vezes em que foi reconhecido
 FRONT = (NOSE[0], NOSE[1] + ExitGate.FRONT_BELOW)
@@ -80,3 +82,32 @@ def simulate_gate(
 
 def through_gate(world: SpikeWorld) -> bool:
     return INSIDE_Y - 60 < world.y < INSIDE_Y and abs(world.x - NOSE[0]) < 60
+
+
+class Fight:
+    """Inimigos que andam até o personagem quando o veem e caem depois de alguns golpes."""
+
+    REACH, SIGHT, SPEED = 140, 420, 90
+
+    def __init__(self, hits: int, moves: bool = True, sight: float = SIGHT) -> None:
+        self.hits, self.moves, self.sight = hits, moves, sight
+        self.fought_at: list[float] = []
+        self._last = 0.0
+
+    def __call__(self, world: Any, fsm: MicroFSM) -> None:
+        attacked, self._last = fsm._next_attack_at > self._last, max(self._last, fsm._next_attack_at)
+        if not world.enemies:
+            return
+        x, y = world.enemies[0]
+        distance = math.dist((x, y), (world.x, world.y))
+        if attacked and distance <= self.REACH:
+            self.hits -= 1
+            self.fought_at.append(world.now)
+            if self.hits <= 0:
+                world.enemies.pop(0)
+                world.closed = False  # o chefe morreu
+        elif self.moves and 60 < distance < self.sight:
+            step = self.SPEED / FPS / distance
+            moved = x + (world.x - x) * step, y + (world.y - y) * step
+            if world.is_floor(*moved):
+                world.enemies[0] = moved

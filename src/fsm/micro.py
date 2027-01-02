@@ -50,7 +50,7 @@ MAX_CHASE_BUMPS = 3
 REACH_GRACE_SECONDS = 0.5
 # A esta distância (fração da largura) ele está em luta, com ou sem caminho na grade
 MELEE_RATIO = 0.07
-# Depois de dar com a grade fechada, deixa de preferir as áreas perto do portão por este tempo
+# Depois de desistir do portão, deixa de preferir as áreas perto dele por este tempo
 EXIT_FORGET_SECONDS = 60.0
 # Descanso com pouca vida e nenhum inimigo por perto. O jogo recupera cerca de 0.5% da vida por segundo.
 REST_BELOW, REST_UNTIL = 0.35, 0.6
@@ -60,7 +60,7 @@ REST_COOLDOWN_SECONDS = 20.0  # depois de ser atingido ou de descansar o máximo
 REST_DAMAGE = 0.03  # perda de vida que mostra que o lugar não é seguro
 # Por quanto tempo uma perda de vida indica que os inimigos por perto o alcançam
 HURT_SECONDS = 1.5
-# Pausa depois de dar com o portão de saída fechado: é preciso derrotar o chefe antes
+# Pausa depois de não conseguir chegar ao portão de saída
 EXIT_RETRY_SECONDS = 15.0
 # Duração da manobra de destravamento
 UNSTUCK_SECONDS = 1.65
@@ -94,6 +94,12 @@ THREAT_RADIUS = 200
 HURT_THREAT_RADIUS = 350
 CHASE_DETOUR = 40  # quanto a perseguição pode afastar do portão sem contar como afastar
 GATE_ROOM_RADIUS = 600  # a esta distância da frente, o inimigo está na sala do portão e pode ser o chefe
+EXIT_MAX_FAILURES = 3  # seguidas sem chegar ao portão, até desistir dele por um tempo
+# Grade fechada: é preciso derrotar o chefe antes. Fica na sala do portão, tentando passar de tempos em tempos, e só vai
+# procurar em outro lugar depois de tanto tempo sem nenhum inimigo por ali.
+GATE_RETRY_SECONDS = 4.0
+GATE_GUARD_SECONDS = 25.0
+GATE_TOUCH_RADIUS = 130  # do vão ao chão diante da grade: travar ali é dar com ela fechada
 
 # Obstáculos quebráveis que fecham o caminho. Um caixote cai com 1 ou 2 golpes, segundo quem joga.
 BARRIER_SEARCH_FRAMES = 5  # cada busca custa cerca de 7 ms, e só ocorre sem área nova alcançável
@@ -240,6 +246,10 @@ class MicroFSM:
         self._switch_searches: int = 0
         self._ignore_exit_until: float = 0.0
         self._forget_exit_until: float = 0.0
+        self._exit_failures: int = 0
+        self._gate_node: int | None = None  # ponto do rastro diante do portão, se já esteve lá
+        self._gate_return: tuple[float, float] = (math.inf, 0.0)  # o mais perto que chegou na volta em curso, e quando
+        self._guard_until: float = 0.0  # até quando fica diante da grade fechada, mesmo sem inimigos
         self._enemy_seen_at: float = 0.0
         self._reached_at: float = 0.0  # última vez em que havia caminho até algum inimigo
         self._rest_since: float | None = None
@@ -997,9 +1007,27 @@ class MicroFSM:
         for enemy in enemies:
             x, y, distance = self._locate(enemy, (width, width * VIEW_H // VIEW_W))
             remaining = memory.remaining(x, y)
+            if remaining <= GATE_ROOM_RADIUS and now < self._guard_until:
+                self._guard_until = now + GATE_GUARD_SECONDS  # o chefe ainda pode estar vivo
             if distance <= threat or remaining <= limit:
                 kept.append(enemy)
         return kept
+
+    def _guard_gate(self, grid: NavGrid, now: float) -> bool:
+        """Diante da grade fechada, espera por ali. Devolve se assumiu o frame."""
+        memory = self.odometry.memory
+        if now >= self._guard_until or memory.attractor is None:
+            return False
+        x, y = memory.attractor[0] - memory.world_x, memory.attractor[1] - memory.world_y
+        direction = (0.0, 0.0)
+        if math.hypot(x, y) > self.exit_gate.ARRIVAL_RADIUS:
+            self._path = self.navigator.plan_to(grid, (0.5 + x / VIEW_W, 0.5 + y / VIEW_H))
+            if self._path is None:
+                return False
+            direction = self._path.direction
+        self.state = MicroState.GO_TO_EXIT
+        self._walk(direction, now)
+        return True
 
     def _go_to_exit(
         self,
@@ -1014,8 +1042,12 @@ class MicroFSM:
         offset, front = gate.offset(memory), gate.front()
         if offset is None or front is None:
             return False
+        if 0.0 < self._guard_until <= now:
+            logger.info("Nenhum inimigo diante do portão fechado. Procurando em outro lugar.")
+            self._guard_until = 0.0
+            self._forget_exit(now)
         if now < self._ignore_exit_until:
-            return False
+            return self._guard_gate(grid, now)
 
         w, h = frame_size
         facing = gate.is_facing(memory)
@@ -1024,25 +1056,70 @@ class MicroFSM:
         else:
             x, y = offset if facing else (front[0] - memory.world_x, front[1] - memory.world_y)
             if abs(x) > VIEW_W / 2 or abs(y) > VIEW_H / 2:
-                return False
+                return self._return_to_gate(shift, grid, now)
             target = 0.5 + x / VIEW_W, 0.5 + y / VIEW_H
             path = self.navigator.plan_to(grid, target, clear_radius=SWITCH_CLEAR_RADIUS if facing else 0)
             if path is None and facing:
                 path = self.navigator.plan_through(grid, target)
             if path is None:
-                return False
+                return self._return_to_gate(shift, grid, now)
             self._path = path
+            self._gate_return = math.inf, now
             norm = math.hypot(x, y) or 1.0
             direction = path.direction if len(path.cells) > 1 else (x / norm, y / norm)
         if self.state != MicroState.GO_TO_EXIT:
             logger.info("Portão de saída com caminho livre. Indo concluir a fase.")
         self.state = MicroState.GO_TO_EXIT
         moving = self._walk(direction, now)
-        if self._spike_wait_expired(now) or self._check_stuck(shift, moving, direction):
-            logger.info("Portão de saída fechado. Tentando mais tarde.")
-            self._ignore_exit_until = now + EXIT_RETRY_SECONDS
-            self._forget_exit_until = now + EXIT_FORGET_SECONDS
+        if facing and math.hypot(*offset) <= GATE_TOUCH_RADIUS and self.state == MicroState.GO_TO_EXIT:
+            if self.stuck_detector.update(shift, moving):
+                if now >= self._guard_until:
+                    logger.info("Portão de saída fechado. Esperando o chefe diante dele.")
+                    self._guard_until = now + GATE_GUARD_SECONDS
+                self.stuck_detector.reset()
+                self._ignore_exit_until = now + GATE_RETRY_SECONDS
+                self._exit_failures = 0
+                self._gate_node = memory.trail.here
+        elif self._spike_wait_expired(now) or self._check_stuck(shift, moving, direction):
+            self._fail_exit(now)
         return True
+
+    def _return_to_gate(self, shift: CameraShift | None, grid: NavGrid, now: float) -> bool:
+        """Volta pelo rastro ao portão em que já esteve: o chefe pode ter morrido. Devolve se assumiu o frame."""
+        memory = self.odometry.memory
+        found = None if self._gate_node is None else memory.trail.route_to(self._gate_node)
+        if found is None:
+            return False
+        route, remaining = found
+        path = self.navigator.follow_route(grid, [(x - memory.world_x, y - memory.world_y) for x, y in route])
+        best, progress_at = self._gate_return
+        if math.isinf(best) or remaining < best - BACKTRACK_MIN_PROGRESS:
+            self._gate_return = remaining, now
+        elif now - progress_at >= BACKTRACK_STALL_SECONDS:
+            self._gate_return = math.inf, now
+            self._fail_exit(now)
+            return False
+        if path is None:
+            return False
+        if self.state != MicroState.GO_TO_EXIT:
+            logger.info("Voltando %.0f px até o portão de saída.", remaining)
+        self._path = path
+        self.state = MicroState.GO_TO_EXIT
+        moving = self._walk(path.direction, now)
+        if self._spike_wait_expired(now) or self._check_stuck(shift, moving, path.direction):
+            self._fail_exit(now)
+        return True
+
+    def _fail_exit(self, now: float) -> None:
+        self._exit_failures += 1
+        self._ignore_exit_until = now + EXIT_RETRY_SECONDS
+        if self._exit_failures >= EXIT_MAX_FAILURES:
+            logger.info("Não consegui chegar ao portão de saída. Tentando mais tarde.")
+            self._forget_exit(now)
+
+    def _forget_exit(self, now: float) -> None:
+        self._exit_failures = 0
+        self._ignore_exit_until = self._forget_exit_until = now + EXIT_FORGET_SECONDS
 
     def _walk(self, direction: tuple[float, float], now: float) -> bool:
         """Anda na direção dada, mas para e espera antes de uma placa com os espinhos para cima."""

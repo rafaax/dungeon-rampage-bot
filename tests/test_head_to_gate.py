@@ -6,16 +6,18 @@ from typing import Any
 import numpy as np
 import pytest
 
+from src.fsm import micro
 from src.fsm.states import MicroState
 from src.vision.detector import Detection
 from src.vision.exit_gate import ExitGate
 from src.vision.navigator import VisualNavigator
 from src.vision.odometry import ExplorationMemory
 from tests.gate_rooms import (
-    FAR_WAY, FRONT, GATE_WALK, NEAR_WAY, NO_WAY, NOSE, simulate_gate, through_gate,
+    FAR_WAY, FRONT, GATE_WALK, NEAR_WAY, NO_WAY, NOSE, Fight, simulate_gate, through_gate,
 )
 from tests.scenes import make_frame
 
+FRONT_OF_GATE = (2325, -1060)
 BEHIND_GATE = (2300, -1480)
 
 
@@ -114,6 +116,58 @@ def test_que_inimigos_valem_a_luta(
     assert fsm._worth_fighting(enemies, 1280, 200.5) == (enemies if fights else [])
     memory.attractor = None  # sem ter visto o portão, nada muda
     assert fsm._worth_fighting(enemies, 1280, 200.5) == enemies
+
+
+# Grade fechada
+
+
+def test_grade_fechada_luta_com_o_chefe_e_passa_depois(monkeypatch: pytest.MonkeyPatch) -> None:
+    boss = Fight(hits=40)
+    result = simulate_gate(
+        NEAR_WAY, monkeypatch, 90, closed=True, walk=GATE_WALK, enemies=[(2330, -1010)], each=boss, until=through_gate
+    )
+    assert boss.hits == 0 and through_gate(result)
+    assert farthest_north(result) > -1700
+
+
+def test_grade_fechada_espera_o_chefe_que_demora(monkeypatch: pytest.MonkeyPatch) -> None:
+    """O chefe só aparece 20 s depois de ele dar com a grade. Antes, ele ia embora na hora e só voltava em 60 s."""
+    boss = Fight(hits=20)
+    far = []
+
+    def each(world: Any, fsm: Any) -> None:
+        if world.now > 101 + 20 and not world.enemies and boss.hits == 20:
+            world.enemies.append((2200, -960))
+        boss(world, fsm)
+        far.append(math.dist((world.x, world.y), FRONT))
+
+    result = simulate_gate(
+        NEAR_WAY, monkeypatch, 60, closed=True, walk=[FRONT_OF_GATE], each=each, until=through_gate
+    )
+    assert boss.hits == 0 and through_gate(result)
+    assert max(far) < micro.GATE_ROOM_RADIUS
+
+
+def test_grade_fechada_sem_ninguem_acaba_procurando_em_outro_lugar(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = simulate_gate(
+        NEAR_WAY, monkeypatch, 100, closed=True, walk=[FRONT_OF_GATE], until=lambda world: world.y < -1400
+    )
+    assert result.y < -1400
+    assert result.seconds > micro.GATE_GUARD_SECONDS
+
+
+def test_depois_de_procurar_longe_volta_ao_portao(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A grade abre enquanto ele está em outra sala, sem área nova perto do portão que o traga de volta."""
+
+    def each(world: Any, fsm: Any) -> None:
+        if world.y < -1400:
+            world.closed = False
+
+    result = simulate_gate(
+        NEAR_WAY, monkeypatch, 170, closed=True, walk=[FRONT_OF_GATE], each=each, until=through_gate
+    )
+    assert farthest_north(result) < -1400
+    assert through_gate(result)
 
 
 def test_chefe_na_frente_da_caveira_nao_apaga_o_portao() -> None:
