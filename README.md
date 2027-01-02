@@ -22,7 +22,7 @@ O bot opera em um loop contínuo dividido em quatro módulos:
   - `spikes.py`: armadilhas de espinhos, atravessadas só com os espinhos recolhidos e com tempo de chegar ao outro
     lado. As que nunca recolhem valem como parede.
   - `switches.py`: botões de chão. Pisa no que está sozinho na sala e ignora o par, que exige dois jogadores.
-  - `barriers.py`: obstáculos quebráveis, como caixotes. Sem área nova alcançável, o bot golpeia os que fecham o caminho.
+  - `barriers.py`: obstáculos quebráveis, como caixotes. Sem área nova alcançável, ou com inimigos só do outro lado, o bot golpeia os que fecham o caminho. A barreira que ele viu e não abriu fica guardada, e ele volta a ela antes de cruzar espinhos.
   - `decoys.py`: descarta enfeites que o detector confunde com inimigos, como pilhas de caveiras.
   - `fire.py`: lançadores de fogo e a faixa que o jato alcança.
   - `exit_gate.py`: portão da caveira, a saída que conclui a fase depois do chefe.
