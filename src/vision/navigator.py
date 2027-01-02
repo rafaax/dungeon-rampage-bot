@@ -558,6 +558,7 @@ class VisualNavigator:
         Passar por onde elas estão sai caro, para preferir o vão já aberto. feet indica a grade do modelo de chão.
         """
         pieces = self._piece_cells(grid, boxes, feet)
+        pieces |= self._slivers(grid.walls, pieces)
         walls = grid.walls & ~pieces
         first_row, last_row = self._playable_rows(grid)
         hud = np.ones(walls.shape, dtype=bool)
@@ -579,6 +580,16 @@ class VisualNavigator:
             openness=openness,
             loose=pieces & grid.walls if grid.loose is None else (grid.loose | pieces) & grid.walls,
         )
+
+    @staticmethod
+    def _slivers(walls: np.ndarray, pieces: np.ndarray) -> np.ndarray:
+        """Colunas de uma célula que sobram ao lado das peças, com chão logo depois, quando a borda delas cai no meio
+        de uma célula. Fechariam o vão de uma barreira em pé. Um muro de verdade é mais grosso que isso."""
+        found = np.zeros_like(pieces)
+        rest = walls & ~pieces
+        found[:, 1:-1] |= rest[:, 1:-1] & pieces[:, 2:] & ~walls[:, :-2]
+        found[:, 1:-1] |= rest[:, 1:-1] & pieces[:, :-2] & ~walls[:, 2:]
+        return found
 
     def _piece_cells(self, grid: NavGrid, boxes: Sequence[tuple[int, int, int, int]], feet: bool) -> np.ndarray:
         """Células das peças. Na vertical sobra folga, para não restar uma linha de contorno; dos lados não, para

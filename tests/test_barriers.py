@@ -1,6 +1,6 @@
 """Barreiras de caixotes: reconhecimento em recortes reais e travessia em um corredor simulado.
 
-O corredor usa os recortes de duas partidas reais, mas o chão em volta, as classes do modelo e o que o golpe quebra
+O corredor usa os recortes de partidas reais, mas o chão em volta, as classes do modelo e o que o golpe quebra
 são simulados. Isto cobre as decisões do bot, e não o alcance do golpe nem a física do jogo.
 """
 
@@ -267,3 +267,23 @@ def test_peca_atras_do_personagem_continua_guardada(screens: ScreenDetector) -> 
     plain[240:340, 600:680] = 90
     tracker.search(plain, memory)
     assert len(tracker.pieces) == 1
+
+
+def standing_barrier(shift: int = 0) -> World:
+    """Sala da terceira partida: a única saída é à esquerda, fechada por duas colunas de caixotes."""
+    world = World((-100, -100, 100, 112))
+    world.open((-900, -100, -100, 112))
+    assert world.paste_real_rows("fileiras_em_pe.png", -210 + shift, -102) >= 9
+    return world
+
+
+@pytest.mark.parametrize("shift", range(0, 20, 4))
+def test_acha_a_passagem_em_uma_barreira_em_pe(screens: ScreenDetector, shift: int) -> None:
+    """Com a borda dos caixotes no meio de uma célula, sobrava ao lado uma coluna que fechava o vão."""
+    world = standing_barrier(shift)
+    memory, tracker, navigator = ExplorationMemory(), BarrierTracker(screens), VisualNavigator()
+    frame = world.view()
+    tracker.search(frame, memory)
+    _, grid = navigator.grid_for(frame, [], [], [], world.predict(frame))
+    goal = navigator.find_breach(grid, [p.box(memory) for p in tracker.pieces], True, memory)
+    assert goal is not None and goal[0] < -200
