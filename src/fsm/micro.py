@@ -85,6 +85,7 @@ SWITCH_CLEAR_RADIUS = 2
 
 # Obstáculos quebráveis que fecham o caminho. Um caixote cai com 1 ou 2 golpes, segundo quem joga.
 BARRIER_SEARCH_FRAMES = 5  # cada busca custa cerca de 7 ms, e só ocorre sem área nova alcançável
+BARRIER_NOTE_FRAMES = 15  # com área nova alcançável, procura só para guardar a barreira e voltar depois
 BARRIER_CONFIRMATIONS = 2  # buscas seguidas que precisam achar a barreira antes de ir até ela
 BARRIER_REACH = 45  # distância do tronco à peça para começar a golpear
 BARRIER_MAX_HITS = 12  # seguidos sem avançar
@@ -94,6 +95,10 @@ BARRIER_RETRY_SECONDS = 30.0  # depois de desistir
 BARRIER_DOUBT_SECONDS = 3.0  # idem, se ele nem chegou a golpear porque de perto nada parecia fechado
 BARRIER_ONWARD_SECONDS = 0.6  # depois de passar, segue em frente até procurar a fileira seguinte
 BARRIER_LOST_FRAMES = 10  # sem caminho pela barreira antes de largá-la
+# Barreira vista e não aberta: tentativas até esquecê-la, espera ao voltar a ela e distância até ser outra
+BARRIER_MAX_TRIES = 2
+BARRIER_WAIT_SECONDS = 1.5
+SAME_BARRIER_RADIUS = 200
 BODY_HALF = 20  # meia largura do personagem
 
 # Loot que não some ao ser tocado (poção com a barra cheia). Distâncias na unidade do espaço global.
@@ -132,10 +137,23 @@ class Breach:
     hits: int = 0  # desde que avançou pela última vez
     frames: int = 0
     lost_frames: int = 0
+    known: bool = False  # o destino pode estar em área já vista: o de uma barreira pendente
     doubts: int = 0  # conferências seguidas em que as peças pareceram não fechar nada
     # Definidos ao encostar: uma das 4 direções e as peças que estão na frente dele
     heading: tuple[float, float] | None = None
     lane: list[Piece] = field(default_factory=list)
+
+
+@dataclass
+class PendingBarrier:
+    """Barreira vista e ainda não aberta: o destino depois dela e o ponto do rastro de onde foi vista."""
+
+    goal: tuple[float, float]
+    node: int
+    tries: int = 0
+    nearest: float = math.inf  # o mais perto que chegou do ponto, na volta em curso
+    progress_at: float = 0.0
+    arrived_at: float | None = None
 
 
 class MicroFSM:
@@ -234,6 +252,8 @@ class MicroFSM:
         self._breach: Breach | None = None
         self._barriers_opened: int = 0
         self._barriers_failed: int = 0
+        self._pending_barriers: list[PendingBarrier] = []
+        self._returning_at: float = 0.0  # última vez em que voltava a uma barreira pendente
         self._breach_searches: int = 0
         self._breach_votes: int = 0
         self._ignore_barriers_until: float = 0.0
@@ -498,6 +518,9 @@ class MicroFSM:
             assert self._breach is not None
             if self._cross_barrier(self._breach, frame, shift, grid, now):
                 return
+        returning, back = self._return_to_barrier(grid, now)
+        if returning:
+            path = back
         self._path = path
         if path is not None:
             sx, sy = path.direction
@@ -513,8 +536,10 @@ class MicroFSM:
             self._current_heading = (sx, sy)
         if now < self._onward[1] and self.odometry.memory.goal is None:
             sx, sy = self._onward[0]  # voltar pelo vão recém-aberto esconderia a fileira seguinte
+        if returning and path is None:
+            sx, sy = 0.0, 0.0  # chegou: espera a busca reconhecer a barreira
         moving = self._walk((sx, sy), now)
-        if self.state == MicroState.WAIT_SPIKES:
+        if self.state == MicroState.WAIT_SPIKES or returning:
             self._chasing_seconds = 0.0  # esperar não é falta de progresso
             trail = self.odometry.memory.trail
             self._backtrack = (trail.target, trail.remaining, now)
@@ -533,15 +558,16 @@ class MicroFSM:
             memory.report_failure(*offset, count=count)
 
     def _find_barrier(self, frame: np.ndarray, grid: NavGrid, now: float) -> bool:
-        """Sem área nova alcançável, procura peças quebráveis que fechem o caminho. Devolve se achou.
+        """Procura peças quebráveis que fechem o caminho. Devolve se achou e é hora de abri-las.
 
-        Uma barreira à vista vem antes de voltar a um ponto distante.
+        Uma barreira à vista vem antes de voltar a um ponto distante. Com área nova alcançável, só a guarda.
         """
         memory = self.odometry.memory
-        if memory.goal is not None or now < self._ignore_barriers_until:
+        busy = memory.goal is not None
+        if now < self._ignore_barriers_until:
             return False
         self._breach_searches += 1
-        if self._breach_searches % BARRIER_SEARCH_FRAMES:
+        if self._breach_searches % (BARRIER_NOTE_FRAMES if busy else BARRIER_SEARCH_FRAMES):
             return False
         self._search_pieces(frame, grid)
         boxes = [piece.box(memory) for piece in self.barriers.pieces]
@@ -550,7 +576,12 @@ class MicroFSM:
         if goal is None or self._breach_votes < BARRIER_CONFIRMATIONS:
             return False
         self._breach_votes = 0
-        self._breach = Breach((memory.world_x + goal[0], memory.world_y + goal[1]), progress_at=now, last_at=now)
+        goal = memory.world_x + goal[0], memory.world_y + goal[1]
+        if self._pending_near(goal) is None:
+            self._pending_barriers.append(PendingBarrier(goal, memory.trail.here))
+        if busy:
+            return False
+        self._breach = Breach(goal, progress_at=now, last_at=now)
         logger.info("Caminho fechado por obstáculos quebráveis. Indo abrir passagem.")
         return True
 
@@ -558,6 +589,66 @@ class MicroFSM:
         # Só o modelo de chão distingue uma peça encoberta de uma que quebrou
         still_there = partial(self.navigator.looks_solid, grid, feet=True) if self._floor_seen else None
         self.barriers.search(frame, self.odometry.memory, still_there)
+
+    def _is_closed(self, goal: tuple[float, float], grid: NavGrid) -> bool:
+        """Este ponto do mapa só se alcança quebrando as peças conhecidas?"""
+        memory = self.odometry.memory
+        boxes = [piece.box(memory) for piece in self.barriers.pieces]
+        target = 0.5 + (goal[0] - memory.world_x) / VIEW_W, 0.5 + (goal[1] - memory.world_y) / VIEW_H
+        return self.navigator.closes_way_to(grid, boxes, self._floor_seen, target)
+
+    def _pending_near(self, goal: tuple[float, float]) -> PendingBarrier | None:
+        return next((p for p in self._pending_barriers if math.dist(p.goal, goal) < SAME_BARRIER_RADIUS), None)
+
+    def _return_to_barrier(self, grid: NavGrid, now: float) -> tuple[bool, NavPath | None]:
+        """Sem mais nada livre a explorar, volta a uma barreira vista e não aberta.
+
+        Devolve se está voltando e o caminho, que é None depois de chegar. Vem antes de cruzar espinhos.
+        """
+        memory = self.odometry.memory
+        trail = memory.trail
+        free_target = trail.target is not None and not trail.target[1]
+        if memory.goal is not None or free_target or trail.crossing is not None or now < self._ignore_barriers_until:
+            return False, None
+        self._pending_barriers = [
+            p for p in self._pending_barriers  # se ele já andou por lá, entrou por outro caminho
+            if all(math.dist(p.goal, node) > trail.ARRIVAL_RADIUS for node in trail.nodes)
+        ]
+        resumed = now - self._returning_at > INTERRUPTED_SECONDS
+        for pending in list(self._pending_barriers):
+            found = trail.route_to(pending.node)
+            if found is None:
+                self._pending_barriers.remove(pending)
+                continue
+            route, remaining = found
+            if resumed or pending.progress_at == 0.0:
+                if remaining > trail.ARRIVAL_RADIUS:
+                    logger.info("Voltando %.0f px até uma barreira que ficou fechada.", remaining)
+                pending.nearest, pending.progress_at, pending.arrived_at = math.inf, now, None
+            self._returning_at = now
+            if remaining < pending.nearest - BACKTRACK_MIN_PROGRESS:
+                pending.nearest, pending.progress_at = remaining, now
+            x, y = trail.nodes[pending.node][0] - memory.world_x, trail.nodes[pending.node][1] - memory.world_y
+            if math.hypot(x, y) <= trail.ARRIVAL_RADIUS:
+                pending.arrived_at = now if pending.arrived_at is None else pending.arrived_at
+                if self._is_closed(pending.goal, grid):
+                    self._breach = Breach(pending.goal, progress_at=now, last_at=now, known=True)
+                    logger.info("De volta à barreira. Indo abrir passagem.")
+                    return True, None
+                if now - pending.arrived_at < BARRIER_WAIT_SECONDS:
+                    return True, None
+            elif now - pending.progress_at < BACKTRACK_STALL_SECONDS:
+                path = self.navigator.follow_route(grid, [(a - memory.world_x, b - memory.world_y) for a, b in route])
+                return path is not None, path
+            self._count_try(pending)
+        return False, None
+
+    def _count_try(self, pending: PendingBarrier) -> None:
+        pending.tries += 1
+        pending.progress_at = 0.0
+        self._pending_barriers.remove(pending)
+        if pending.tries < BARRIER_MAX_TRIES:
+            self._pending_barriers.append(pending)  # depois das outras
 
     def _cross_barrier(
         self, breach: Breach, frame: np.ndarray, shift: CameraShift | None, grid: NavGrid, now: float
@@ -600,7 +691,10 @@ class MicroFSM:
         """Confere no caminho se há mesmo área nova depois das peças. Tolera uma falha isolada."""
         memory = self.odometry.memory
         boxes = [piece.box(memory) for piece in self.barriers.pieces]
-        found = self.navigator.find_breach(grid, boxes, self._floor_seen, memory) is not None
+        if breach.known:
+            found = self._is_closed(breach.goal, grid)
+        else:
+            found = self.navigator.find_breach(grid, boxes, self._floor_seen, memory) is not None
         breach.doubts = 0 if found else breach.doubts + 1
         return breach.doubts < BARRIER_CONFIRMATIONS
 
@@ -697,6 +791,9 @@ class MicroFSM:
         logger.info("Passagem aberta. Seguindo a exploração.")
         self._barriers_opened += 1
         self.odometry.memory.forgive(*breach.goal)
+        pending = self._pending_near(breach.goal)
+        if pending is not None:
+            self._pending_barriers.remove(pending)
         self._breach = None
         self._breach_searches = BARRIER_SEARCH_FRAMES - 1  # procura a fileira seguinte já no próximo frame
         self._onward = breach.heading, now + BARRIER_ONWARD_SECONDS
@@ -705,6 +802,9 @@ class MicroFSM:
     def _give_up_barrier(self, now: float, reason: str, retry: float = BARRIER_RETRY_SECONDS) -> None:
         logger.info("%s Tentando de novo em %.0f s.", reason, retry)
         self._barriers_failed += retry >= BARRIER_RETRY_SECONDS  # uma dúvida não é uma barreira que resistiu
+        pending = None if self._breach is None else self._pending_near(self._breach.goal)
+        if pending is not None:
+            self._count_try(pending)
         self._breach = None
         self._ignore_barriers_until = now + retry
 

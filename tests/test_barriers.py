@@ -304,6 +304,24 @@ def test_barreira_a_vista_vem_antes_de_voltar(screens: ScreenDetector, clock: Cl
     assert sim.run(15, until=lambda: world.x < -300)
 
 
+def test_volta_a_barreira_que_ficou_para_tras(screens: ScreenDetector, clock: Clock) -> None:
+    world = standing_barrier()
+    world.open((-100, -700, 100, 100))  # corredor sem saída, que ele explora primeiro
+    sim = Simulation(world, screens, clock)
+    assert sim.run(12, until=lambda: world.y < -350)
+    assert MicroState.BREAK_BARRIER not in sim.states
+    assert sim.run(25, until=lambda: world.x < -300)
+
+
+def test_desiste_da_barreira_pendente_que_nao_abre(screens: ScreenDetector, clock: Clock) -> None:
+    world = standing_barrier()
+    world.open((-100, -700, 100, 100))
+    sim = Simulation(world, screens, clock, hits_needed=10_000)
+    sim.run(50)  # vê a barreira, volta a ela, desiste e só tenta de novo depois da espera
+    assert 1 <= sim.fsm._barriers_failed <= 2
+    assert sim.breaking_seconds < 15
+
+
 def test_peca_encoberta_por_inimigo_continua_guardada(screens: ScreenDetector) -> None:
     world = World((-300, -300, 300, 300))
     world.add_crate(0, -200)
