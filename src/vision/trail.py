@@ -42,6 +42,7 @@ class Trail:
     RECENT_FRAMES = 100  # além disso, pode ser vista de outra sala, onde não ter acesso é normal
     # Vezes em que a área atrás de espinhos, que pode ser a única saída, volta a valer depois de descartada
     MAX_RETRIES = 2
+    SAME_LEAD_TILES = 3  # blocos tão próximos são a mesma saída, vista de outro lugar
 
     def __init__(self) -> None:
         self.reset()
@@ -55,6 +56,7 @@ class Trail:
         self._shelved: dict[Tile, Frontier] = {}  # atrás de espinhos e descartadas sem ele ter ido lá
         # Para onde está voltando: ponto do rastro e se a área nova de lá fica atrás de espinhos
         self.target: tuple[int, bool] | None = None
+        self.lead: Tile | None = None  # área nova em curso rumo ao portão já visto
         self.arrived_frames = 0  # frames no ponto de retorno sem achar a área nova
         self.remaining = 0.0  # quanto falta andar até ele
         self.crossing: Point | None = None  # destino além dos espinhos, enquanto os atravessa
@@ -77,11 +79,13 @@ class Trail:
             self._links[nearest].add(self._current)
         self._current = nearest
 
-    def note_frontiers(self, tiles: set[Tile], behind_hazard: bool, tile_size: float = 0.0) -> None:
+    def note_frontiers(
+        self, tiles: set[Tile], behind_hazard: bool, tile_size: float = 0.0, closest: bool = False
+    ) -> None:
         """Anota os blocos inexplorados que estão alcançáveis agora.
 
         Para os atrás de espinhos, com tile_size, guarda o ponto mais perto deles: de longe, eles podem estar fora da
-        tela, e é ali que se espera.
+        tela, e é ali que se espera. Com closest, faz o mesmo com os livres.
         """
         for tile in tiles:
             known = self.frontiers.get(tile)
@@ -102,7 +106,7 @@ class Trail:
             lost_access = behind_hazard and self._frame - known.free_at > self.MAX_SIGHTING_GAP
             if known.behind_hazard != behind_hazard and (lost_access or not behind_hazard):
                 known.node, known.behind_hazard = self._current, behind_hazard
-            elif known.behind_hazard and behind_hazard and tile_size:
+            elif known.behind_hazard == behind_hazard and (behind_hazard or closest) and tile_size:
                 center = (tile[0] + 0.5) * tile_size, (tile[1] + 0.5) * tile_size
                 if math.dist(self.nodes[self._current], center) < math.dist(self.nodes[known.node], center):
                     known.node = self._current
@@ -154,6 +158,9 @@ class Trail:
         Devolve os blocos que ele prometia.
         """
         dropped = [tile for tile, frontier in self.frontiers.items() if (frontier.node, frontier.behind_hazard) == self.target]
+        if self.lead in dropped:
+            # Do mesmo ponto se viam outras saídas, que continuam valendo
+            dropped = [tile for tile in dropped if math.dist(tile, self.lead) <= self.SAME_LEAD_TILES]
         for tile in dropped:
             self.drop(tile)
         self.target = self.crossing = None
@@ -193,6 +200,47 @@ class Trail:
     def here(self) -> int:
         """Ponto do rastro em que o personagem está, ou -1 no começo."""
         return self._current
+
+    def best_lead(
+        self, usable: dict[Tile, float], tile_size: float, weight: float, hazard_cost: float, keep: float
+    ) -> tuple[Tile, float] | None:
+        """Área nova que mais promete levar a um lugar e o custo dela. usable diz quanto falta a partir de cada bloco.
+
+        O custo soma o que há para andar e, com peso maior, o que ainda faltará ao chegar. A escolha em curso só muda
+        por outra que custe pelo menos keep a menos, para não ficar alternando entre duas parecidas.
+        """
+        if self._current < 0:
+            return None
+        distance, _ = self._distances()
+        here = self.nodes[self._current]
+        costs = {}
+        for tile, remaining in usable.items():
+            frontier = self.frontiers[tile]
+            center = (tile[0] + 0.5) * tile_size, (tile[1] + 0.5) * tile_size
+            if frontier.seen_at == self._frame and not frontier.behind_hazard:
+                walk = math.dist(here, center)
+            elif frontier.node in distance:
+                walk = distance[frontier.node] + math.dist(self.nodes[frontier.node], center)
+            else:
+                continue
+            costs[tile] = walk + weight * remaining + hazard_cost * frontier.behind_hazard
+        if not costs:
+            self.lead = None
+            return None
+        if self.lead is not None and not (self.lead in costs and self.is_reachable_now(self.lead)):
+            # Um bloco depois da borda da tela sai de vista quando ele anda. A mesma saída continua em um vizinho.
+            near = [t for t in costs if self.is_reachable_now(t) and math.dist(t, self.lead) <= self.SAME_LEAD_TILES]
+            self.lead = min(near, key=lambda tile: costs[tile], default=self.lead)
+        best = min(costs, key=lambda tile: costs[tile])
+        if self.lead in costs and costs[self.lead] < costs[best] + keep:
+            best = self.lead
+        self.lead = best
+        return best, costs[best]
+
+    def is_reachable_now(self, tile: Tile) -> bool:
+        """Está na tela, com acesso sem espinhos, neste frame?"""
+        frontier = self.frontiers[tile]
+        return frontier.seen_at == self._frame and not frontier.behind_hazard
 
     def route_to(self, node: int) -> tuple[list[Point], float] | None:
         """Pontos do rastro até este e quanto falta andar."""

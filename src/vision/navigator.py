@@ -9,6 +9,7 @@ import numpy as np
 from src.vision.detector import Detection
 from src.vision.floor import FLOOR, SPIKES
 from src.vision.odometry import VIEW_H, VIEW_W, ExplorationMemory
+from src.vision.trail import Trail
 from src.vision.wall_memory import WallMemory
 
 # 8 direções unitárias (N, NE, L, SE, S, SO, O, NO)
@@ -122,6 +123,7 @@ class VisualNavigator:
     # Quanto depois da borda da tela fica o ponto que diz se uma saída leva a área nova
     BEYOND_BORDER = 60
     HOLD_GOAL_FRAMES = 5
+    HOLD_LEAD_FRAMES = 18  # idem, na ida ao portão: na borda da tela, ela aparece e some a cada passo
     # A grade fica na altura do centro da tela, que é o tronco. Os pés pisam este tanto abaixo (de 720 px).
     FEET_BELOW = 25
     # Folga acima e abaixo de uma peça quebrável, em pixels de uma tela 1280x720: o contorno, a sombra e o erro do
@@ -746,6 +748,11 @@ class VisualNavigator:
                 self._note_new_cells(grid, blocked, min_distance, memory, behind_hazard=True)
         memory.rule_out_closed()
 
+        lead = memory.choose_lead()
+        if lead is not None:
+            layers = (wide | hazard, wide_loose | hazard, narrow | hazard)
+            return self._follow_lead(grid, lead, layers, (crossing, narrow_crossing), memory, choose)
+
         returning = memory.trail.target is not None  # não muda de plano por algo visto em um só frame
         for blocked, confirmed in (
             (wide | hazard, returning),
@@ -765,6 +772,42 @@ class VisualNavigator:
             or choose(narrow | hazard, memory)
         )
 
+    def _follow_lead(
+        self,
+        grid: NavGrid,
+        lead: tuple[int, int],
+        layers: Sequence[np.ndarray],
+        crossings: tuple[np.ndarray, np.ndarray],
+        memory: ExplorationMemory,
+        choose: Callable[..., NavPath | None],
+    ) -> NavPath | None:
+        """Caminho até a área nova que mais aproxima do portão já visto: direto, se ela está na tela, ou pelo rastro."""
+        trail = memory.trail
+        if trail.is_reachable_now(lead):
+            for blocked in layers:
+                path = choose(blocked, memory, only_new=True, near=lead)
+                if path is not None:
+                    trail.target = None
+                    offsets = (self.cell_offset(grid, *cell) for cell in path.cells)
+                    memory.lead_route = [(memory.world_x + x, memory.world_y + y) for x, y in offsets]
+                    memory.lead_lost_frames = memory.goal_lost_frames = 0
+                    return path
+        elif memory.lead_route:
+            memory.lead_lost_frames += 1
+            route = [(x - memory.world_x, y - memory.world_y) for x, y in memory.lead_route]
+            path = self.follow_route(grid, route)
+            if path is not None and memory.lead_lost_frames <= self.HOLD_LEAD_FRAMES:
+                return path
+            memory.lead_route = []
+        frontier = trail.frontiers[lead]
+        target = frontier.node, frontier.behind_hazard
+        if trail.target != target:
+            trail.target, trail.arrived_frames = target, 0
+        path = self._plan_back(grid, crossings, memory, choose)
+        for blocked in layers:
+            path = path or choose(blocked, memory)
+        return path
+
     def _explore_in(
         self,
         grid: NavGrid,
@@ -777,8 +820,12 @@ class VisualNavigator:
         confirmed: bool = False,
         steady: bool = False,
         avoid: np.ndarray | None = None,
+        near: tuple[int, int] | None = None,
     ) -> NavPath | None:
-        """Melhor destino entre as células alcançáveis, ou None. O inexplorado fica guardado em memory."""
+        """Melhor destino entre as células alcançáveis, ou None. O inexplorado fica guardado em memory.
+
+        Com near, considera só as que levam a este bloco do mapa.
+        """
         ys, xs, dist = self._far_cells(grid, blocked, min_distance)
         if avoid is not None:
             allowed = ~avoid[ys, xs]
@@ -790,6 +837,10 @@ class VisualNavigator:
                 new = visits == 0
                 if confirmed:
                     new &= memory.confirmed_at(*self._points_of_interest(grid, xs, ys, memory), steady)
+                if near is not None:
+                    x, y = self._points_of_interest(grid, xs, ys, memory)
+                    new &= np.floor((memory.world_x + x) / memory.TILE) == near[0]
+                    new &= np.floor((memory.world_y + y) / memory.TILE) == near[1]
                 xs, ys, dist, visits = xs[new], ys[new], dist[new], visits[new]
         if xs.size == 0:
             return None
@@ -872,6 +923,9 @@ class VisualNavigator:
 
     def follow_route(self, grid: NavGrid, route: Sequence[tuple[float, float]]) -> NavPath | None:
         """Caminho até um ponto adiante desta rota do rastro, relativa ao personagem."""
+        # O rastro pode dar uma volta e passar de novo por onde ele está. Sem cortá-la, ele iria e voltaria no lugar.
+        here = [i for i, point in enumerate(route) if math.hypot(*point) <= Trail.MERGE_RADIUS]
+        route = route[here[-1] :] if here else route
         # Mira longe no rastro para não seguir cada curva dele, e perto se o ponto não tem caminho
         for ahead in (6, 3, 1):
             x, y = route[min(ahead, len(route) - 1)]

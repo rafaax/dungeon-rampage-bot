@@ -89,6 +89,11 @@ class ExplorationMemory:
     MAX_BUMPS = 40
     # Frames seguidos com acesso livre até um bloco deixar de contar como atrás de espinhos
     MIN_FREE_FRAMES = 5
+    # Com o atrator, cada pixel que ainda faltará até ele pesa mais que um pixel a andar agora. Assim, voltar por um
+    # caminho longo até uma área perto dele ganha de entrar em outra sala que fica mais à mão.
+    REMAINING_WEIGHT = 3.0
+    SPIKES_COST = 800.0  # cruzar espinhos vale um desvio deste tamanho: uns 5 s andando
+    KEEP_LEAD = 300.0
 
     def __init__(self) -> None:
         self._visits = np.zeros((self.TILES, self.TILES), dtype=np.uint16)
@@ -110,6 +115,10 @@ class ExplorationMemory:
         self._marked_at: tuple[float, float] | None = None
         self.discovered = 0  # blocos visitados pela primeira vez na fase
         self.attractor: tuple[float, float] | None = None  # ponto do mapa de que vale se aproximar
+        self.attractor_wall: tuple[float, float, float] | None = None  # muro acima dele, a contornar: x1, x2, y
+        self.lead_route: list[tuple[float, float]] = []  # último caminho direto até ela, em pontos do mapa
+        self.lead_lost_frames = 0  # frames seguidos sem vê-la depois disso
+        self.lead_cost = math.inf  # custo da área nova escolhida rumo a ele, ou infinito se não há nenhuma
         self.bumps: list[tuple[float, float]] = []  # pontos do mapa em que ele bateu e não passou
         self.goal_lost_frames = 0  # frames seguidos em que o destino abaixo não apareceu
         self.goal: tuple[float, float] | None = None  # destino inexplorado em curso, em coordenadas globais
@@ -184,6 +193,51 @@ class ExplorationMemory:
         gained = math.hypot(x, y) - np.hypot(offsets_x - x, offsets_y - y)
         return gained / np.maximum(np.hypot(offsets_x, offsets_y), 1.0)
 
+    def remaining(self, x: float, y: float) -> float:
+        """Distância deste ponto do mapa até o atrator, contornando o muro dele para quem está atrás."""
+        if self.attractor is None:
+            return 0.0
+        goal_x, goal_y = self.attractor
+        direct = math.hypot(goal_x - x, goal_y - y)
+        if self.attractor_wall is None:
+            return direct
+        left, right, wall_y = self.attractor_wall
+        if y >= wall_y or goal_y <= wall_y:
+            return direct
+        crossing = x + (goal_x - x) * (wall_y - y) / (goal_y - y)
+        if not left < crossing < right:
+            return direct
+        return min(
+            math.hypot(side - x, wall_y - y) + math.hypot(goal_x - side, goal_y - wall_y) for side in (left, right)
+        )
+
+    def cost_through(self, walk: float, x: float, y: float) -> float:
+        """Custo de andar tanto até este ponto do mapa e seguir dele ao atrator, na escala do lead_cost."""
+        return walk + self.REMAINING_WEIGHT * self.remaining(x, y)
+
+    def leads(self) -> dict[tuple[int, int], float]:
+        """Blocos inexplorados e confirmados, e quanto falta de cada um até o atrator."""
+        tiles = [tile for tile in self.trail.frontiers if self.trail.is_confirmed(tile)]
+        if not tiles:
+            return {}
+        centers = (np.array(tiles) + 0.5) * self.TILE
+        visits = self.visits_at(centers[:, 0] - self.world_x, centers[:, 1] - self.world_y)
+        return {
+            tile: self.remaining(x, y) for tile, (x, y), count in zip(tiles, centers.tolist(), visits.tolist()) if not count
+        }
+
+    def choose_lead(self) -> tuple[int, int] | None:
+        """Área nova por onde seguir até o atrator. None se não há atrator ou se nada mais pode levar a ele."""
+        found = None
+        if self.attractor is not None:
+            found = self.trail.best_lead(
+                self.leads(), self.TILE, self.REMAINING_WEIGHT, self.SPIKES_COST, self.KEEP_LEAD
+            )
+        else:
+            self.trail.lead = None
+        self.lead_cost = math.inf if found is None else found[1]
+        return None if found is None else found[0]
+
     def note_bump(self, direction: tuple[float, float]) -> None:
         """Guarda o ponto logo à frente, em que o personagem ficou travado."""
         norm = math.hypot(*direction) or 1.0
@@ -242,7 +296,8 @@ class ExplorationMemory:
 
     def note_frontiers(self, offsets_x: np.ndarray, offsets_y: np.ndarray, behind_hazard: bool = False) -> None:
         """Guarda no rastro os blocos inexplorados vistos nestes pontos, relativos ao personagem."""
-        self.trail.note_frontiers(set(self._tiles_of(offsets_x, offsets_y)), behind_hazard, self.TILE)
+        tiles = set(self._tiles_of(offsets_x, offsets_y))
+        self.trail.note_frontiers(tiles, behind_hazard, self.TILE, closest=self.attractor is not None)
 
     def confirmed_at(self, offsets_x: np.ndarray, offsets_y: np.ndarray, steady: bool) -> np.ndarray:
         """Quais destes pontos ficam em área nova vista por frames suficientes, ou seguidos se steady."""
